@@ -12,18 +12,25 @@ const learnContainer = document.getElementById('learn-skills-container');
 let teachSkills = profile.teach_skills ?? [];
 let learnSkills = profile.learn_skills ?? [];
 
-function renderTags() {
-  teachContainer.innerHTML = teachSkills.map(s => `
-    <span class="skill-tag skill-tag-teach">
-      ${s} <button type="button" class="tag-remove" data-skill="${s}" data-type="teach">×</button>
-    </span>
-  `).join('');
+function createSkillTag(skill, type) {
+  const span = document.createElement('span');
+  span.className = `skill-tag skill-tag-${type}`;
+  span.textContent = `${skill} `;
 
-  learnContainer.innerHTML = learnSkills.map(s => `
-    <span class="skill-tag skill-tag-learn">
-      ${s} <button type="button" class="tag-remove" data-skill="${s}" data-type="learn">×</button>
-    </span>
-  `).join('');
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'tag-remove';
+  button.dataset.skill = skill;
+  button.dataset.type = type;
+  button.textContent = '×';
+
+  span.appendChild(button);
+  return span;
+}
+
+function renderTags() {
+  teachContainer.replaceChildren(...teachSkills.map(s => createSkillTag(s, 'teach')));
+  learnContainer.replaceChildren(...learnSkills.map(s => createSkillTag(s, 'learn')));
 }
 
 renderTags();
