@@ -12,17 +12,19 @@ document.getElementById('bio').textContent = profile.bio ?? '';
 const teachContainer = document.getElementById('teach-tags-container');
 const learnContainer = document.getElementById('learn-tags-container');
 
-let teachSkills = profile.teach_skills ?? [];
-let learnSkills = profile.learn_skills ?? [];
+const teachSkills = profile.teach_skills ?? [];
+const learnSkills = profile.learn_skills ?? [];
+
+function createSkillTag(skill, type) {
+  const span = document.createElement('span');
+  span.className = `skill-tag skill-tag-${type}`;
+  span.textContent = skill;
+  return span;
+}
 
 function renderTags() {
-  teachContainer.innerHTML = teachSkills.map(s => `
-    <span class="skill-tag skill-tag-teach"> ${s} </span>
-  `).join('');
-
-  learnContainer.innerHTML = learnSkills.map(s => `
-    <span class="skill-tag skill-tag-teach"> ${s} </span>
-  `).join('');
+  teachContainer.replaceChildren(...teachSkills.map(s => createSkillTag(s, 'teach')));
+  learnContainer.replaceChildren(...learnSkills.map(s => createSkillTag(s, 'learn')));
 }
 
 renderTags();
