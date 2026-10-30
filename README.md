@@ -1,6 +1,8 @@
 # SkillSwap
 
-A web app that matches people who want to teach a skill with people who want to learn one, through a swipe based interface inspired by dating apps.
+A university team project that matches people who want to teach a skill with people who want to learn one. Built with FastAPI, Supabase and vanilla JavaScript.
+
+[Features](#features) · [Setup](#setup) · [Security work](#security-review-and-remediation) · [My contribution](#what-i-worked-on)
 
 ![SkillSwap demo](docs/demo.gif)
 
@@ -34,6 +36,17 @@ Someone who plays guitar but wants to learn Python, and someone who codes but wa
 - Supabase (PostgreSQL) backing auth, profiles, skills, swipes, matches and messages
 - A frontend written in plain JavaScript ES modules with no framework, plus a shared `app.js` that provides the authenticated fetch wrapper, toast alerts, inline form errors, initials based avatars and a responsive hamburger navbar
 - Static pages served directly by FastAPI, including a custom 404 page
+
+## Security review and remediation
+
+After delivery, I reviewed the application and remediated two security issues:
+
+| Finding | Remediation |
+| --- | --- |
+| Stored XSS in chat, matches and profile views | Replaced unsafe user-content HTML insertion with explicit text-node rendering. |
+| Messaging without a mutual match | Added API-layer authorisation checks instead of relying on interface restrictions. |
+
+This work is a focused review of those behaviours, not a claim that the entire application has been independently audited.
 
 ## Tech stack
 
