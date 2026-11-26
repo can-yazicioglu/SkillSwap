@@ -116,8 +116,13 @@ I set up and led this project, organising the site structure and assigning roles
 
 ## Team
 
-Built as a first year group project at the University of Manchester by Henry Li, Isaac Chung, Yusuf Hussein, Shivam Babbar and Can Yazıcıoğlu.
+Built by a six-person first-year project team at the University of Manchester, led by Can Yazıcıoğlu. Team members listed here include Henry Li, Isaac Chung, Yusuf Hussein and Shivam Babbar.
 
 ## License
 
 Released under the MIT License. See [LICENSE](LICENSE) for details.
+
+
+## Author and current profile
+
+[Can Yazıcıoğlu](https://canyazicioglu.com) · [Current CV](https://canyazicioglu.com/Can_Yazicioglu_CV.pdf) · [Research](https://canyazicioglu.com/research.html) · [LinkedIn](https://www.linkedin.com/in/canyaziciogluln/) · [ORCID](https://orcid.org/0009-0002-5685-7479)
