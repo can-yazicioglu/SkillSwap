@@ -1,0 +1,539 @@
+"""An in-memory stand-in for the Supabase services that SkillSwap calls.
+
+FakeSupabase is an httpx transport. The tests hand it to a real supabase-py
+client, so every call still goes through the same client, query builder and
+response parsing as in production. Only the server side is replaced.
+
+It answers the auth "get user" request and the PostgREST requests that
+backend/database.py makes: filters (eq, neq, comparisons, in, is.null, not
+and the or/and logic trees), select lists with many-to-one embedding,
+order, limit, offset, single-row responses, inserts, updates and deletes.
+The tables, defaults, constraints and the match trigger mirror schema.sql,
+and the errors use the codes and HTTP statuses that PostgREST returns.
+tests/test_schema.py runs the real schema.sql on PostgreSQL. Filters, query
+parameters, select items and Prefer options that it does not implement raise
+UnsupportedRequest, so a test fails loudly when the app starts using them.
+"""
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl
+
+import httpx
+
+OBJECT_MEDIA_TYPE = "application/vnd.pgrst.object+json"
+RESERVED_PARAMETERS = {"select", "order", "limit", "offset"}
+# PostgREST options for upserts and bulk inserts, which the fake does not implement
+UNSUPPORTED_PARAMETERS = {"on_conflict", "columns"}
+SUPPORTED_PREFERENCES = {"return=representation", "return=minimal"}
+# Aliases and casts, JSON paths, join hints and spreads in a select list
+UNSUPPORTED_SELECT_MARKERS = (":", "->", "!", "...")
+COMPARISONS = {
+    "eq": lambda left, right: left == right,
+    "neq": lambda left, right: left != right,
+    "gt": lambda left, right: left > right,
+    "gte": lambda left, right: left >= right,
+    "lt": lambda left, right: left < right,
+    "lte": lambda left, right: left <= right,
+}
+
+
+@dataclass(frozen=True)
+class Table:
+    """One table of schema.sql. Every table's primary key is "id"."""
+
+    columns: dict[str, str]
+    not_null: tuple[str, ...] = ()
+    unique: tuple[tuple[str, ...], ...] = (("id",),)
+    references: dict[str, str] = field(default_factory=dict)
+    checks: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    defaults: dict[str, object] = field(default_factory=dict)
+
+
+# Column types are "uuid", "identity" (bigint generated always as identity),
+# "bigint", "text" and "timestamptz" (default now()).
+SCHEMA = {
+    "profiles": Table(
+        columns={"id": "uuid", "username": "text", "bio": "text"},
+        not_null=("id", "username"),
+        unique=(("id",), ("username",)),
+        defaults={"bio": ""},
+    ),
+    "skills": Table(
+        columns={"id": "identity", "name": "text"},
+        not_null=("name",),
+        unique=(("id",), ("name",)),
+    ),
+    "user_skills": Table(
+        columns={"id": "identity", "user_id": "uuid", "skill_id": "bigint", "type": "text"},
+        not_null=("type",),
+        references={"user_id": "profiles", "skill_id": "skills"},
+        checks={"type": ("teach", "learn")},
+    ),
+    "swipes": Table(
+        columns={"id": "identity", "swiper_id": "uuid", "swiped_id": "uuid", "direction": "text",
+                 "created_at": "timestamptz"},
+        not_null=("direction",),
+        unique=(("id",), ("swiper_id", "swiped_id")),
+        references={"swiper_id": "profiles", "swiped_id": "profiles"},
+        checks={"direction": ("like", "pass")},
+    ),
+    "matches": Table(
+        columns={"id": "identity", "user1_id": "uuid", "user2_id": "uuid", "created_at": "timestamptz"},
+        unique=(("id",), ("user1_id", "user2_id")),
+        references={"user1_id": "profiles", "user2_id": "profiles"},
+    ),
+    "messages": Table(
+        columns={"id": "identity", "sender_id": "uuid", "receiver_id": "uuid", "content": "text",
+                 "sent_at": "timestamptz"},
+        not_null=("content",),
+        references={"sender_id": "profiles", "receiver_id": "profiles"},
+    ),
+}
+
+
+class UnsupportedRequest(Exception):
+    """The app sent a request that this fake does not implement."""
+
+
+class PostgrestError(Exception):
+    """An error response in the shape PostgREST uses."""
+
+    def __init__(self, status: int, code: str, message: str, details: str | None = None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.details = details
+
+    def response(self) -> httpx.Response:
+        body = {"code": self.code, "details": self.details, "hint": None, "message": self.message}
+        return httpx.Response(self.status, json=body)
+
+
+@dataclass(frozen=True)
+class User:
+    """A signed-up user: the auth account, its profile and an access token."""
+
+    id: str
+    email: str
+    username: str
+    token: str
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.token}"}
+
+
+class FakeSupabase(httpx.BaseTransport):
+    """Serves the Supabase auth and REST APIs from memory."""
+
+    def __init__(self, api_key: str):
+        self.api_key = api_key
+        self.tables: dict[str, list[dict]] = {name: [] for name in SCHEMA}
+        self.users_by_token: dict[str, dict] = {}
+        self._next_identity = {name: 1 for name in SCHEMA}
+        self._clock = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    # ----- test helpers -------------------------------------------------
+
+    def add_user(self, email: str, username: str | None = None, with_profile: bool = True) -> User:
+        """Signs a user up, as Supabase Auth plus the handle_new_user trigger would.
+
+        with_profile=False leaves out the profile row, like an account that was
+        created before the trigger existed and was never backfilled.
+        """
+        user_id = str(uuid.uuid4())
+        metadata = {"username": username} if username is not None else {}
+        profile_name = username if username is not None else email.split("@")[0]
+        if with_profile:
+            self._insert("profiles", {"id": user_id, "username": profile_name})
+        token = f"token-{user_id}"
+        self.users_by_token[token] = {
+            "id": user_id,
+            "aud": "authenticated",
+            "role": "authenticated",
+            "email": email,
+            "app_metadata": {"provider": "email"},
+            "user_metadata": metadata,
+            "created_at": self._now(),
+        }
+        return User(id=user_id, email=email, username=profile_name, token=token)
+
+    def insert(self, table: str, row: dict) -> dict:
+        """Inserts a row directly, with the same checks and triggers as the REST API."""
+        return self._insert(table, row)
+
+    def update(self, table: str, changes: dict, **equal_to) -> None:
+        """Changes the matching rows directly, with the same checks as the REST API."""
+        rows = [row for row in self.tables[table] if all(row[name] == value for name, value in equal_to.items())]
+        try:
+            self._update_rows(table, rows, changes)
+        except PostgrestError as error:
+            raise AssertionError(f"{error.code}: {error.message}") from error
+
+    def rows(self, table: str, **equal_to) -> list[dict]:
+        """Returns copies of the rows whose columns equal the given values."""
+        return [dict(row) for row in self.tables[table]
+                if all(row[name] == value for name, value in equal_to.items())]
+
+    # ----- HTTP ---------------------------------------------------------
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        try:
+            if request.url.path == "/auth/v1/user" and request.method == "GET":
+                return self._get_user(request)
+            if request.url.path.startswith("/rest/v1/"):
+                self._check_service_key(request)
+                return self._rest(request, request.url.path[len("/rest/v1/"):])
+        except PostgrestError as error:
+            return error.response()
+        raise UnsupportedRequest(f"{request.method} {request.url.path}")
+
+    def _get_user(self, request: httpx.Request) -> httpx.Response:
+        token = request.headers.get("authorization", "").removeprefix("Bearer ")
+        user = self.users_by_token.get(token)
+        if user is None:
+            return httpx.Response(403, json={"code": 403, "error_code": "bad_jwt", "msg": "invalid JWT"})
+        return httpx.Response(200, json=user)
+
+    def _check_service_key(self, request: httpx.Request) -> None:
+        # The backend must use the secret key. Row level security blocks every
+        # table for the publishable key, so any other key would see nothing.
+        if (request.headers.get("apikey") != self.api_key
+                or request.headers.get("authorization") != f"Bearer {self.api_key}"):
+            raise PostgrestError(401, "42501", "permission denied: the request did not use the secret key")
+
+    def _rest(self, request: httpx.Request, table_name: str) -> httpx.Response:
+        if table_name not in SCHEMA:
+            raise PostgrestError(404, "PGRST205", f"Could not find the table 'public.{table_name}' in the schema cache")
+        preferences = {option.strip() for option in request.headers.get("prefer", "").split(",") if option.strip()}
+        if preferences - SUPPORTED_PREFERENCES:
+            raise UnsupportedRequest(f"Prefer: {', '.join(sorted(preferences - SUPPORTED_PREFERENCES))}")
+        parameters = parse_qsl(request.url.query.decode(), keep_blank_values=True)
+        for name, _ in parameters:
+            # A dotted name is a negated logic tree (not.and, not.or), which would
+            # need three-valued logic, or an option for an embedded table
+            if name in UNSUPPORTED_PARAMETERS or "." in name:
+                raise UnsupportedRequest(f"query parameter {name}")
+        options = {name: value for name, value in parameters if name in RESERVED_PARAMETERS}
+        predicates = [self._parse_filter(table_name, name, value)
+                      for name, value in parameters if name not in RESERVED_PARAMETERS]
+
+        def selected(row: dict) -> bool:
+            return all(predicate(row) for predicate in predicates)
+
+        if request.method == "GET":
+            rows = [row for row in self.tables[table_name] if selected(row)]
+            rows = self._order(table_name, rows, options.get("order"))
+            offset = int(options.get("offset", 0))
+            if "limit" in options:
+                rows = rows[offset:offset + int(options["limit"])]
+            else:
+                rows = rows[offset:]
+            return self._respond(request, 200, self._project(table_name, rows, options.get("select", "*")))
+
+        if request.method == "POST":
+            if predicates:
+                raise UnsupportedRequest("only plain inserts are supported")
+            body = json.loads(request.content)
+            new_rows = body if isinstance(body, list) else [body]
+            inserted = self._insert_all(table_name, new_rows)
+            return self._respond(request, 201, self._project(table_name, inserted, options.get("select", "*")))
+
+        if request.method == "PATCH":
+            rows = [row for row in self.tables[table_name] if selected(row)]
+            self._update_rows(table_name, rows, json.loads(request.content))
+            return self._respond(request, 200, self._project(table_name, rows, options.get("select", "*")))
+
+        if request.method == "DELETE":
+            referenced = {target for other in SCHEMA.values() for target in other.references.values()}
+            if table_name in referenced:
+                raise UnsupportedRequest(f"deleting from {table_name} would need the on delete cascade rules")
+            deleted = [row for row in self.tables[table_name] if selected(row)]
+            self.tables[table_name] = [row for row in self.tables[table_name] if not selected(row)]
+            return self._respond(request, 200, self._project(table_name, deleted, options.get("select", "*")))
+
+        raise UnsupportedRequest(f"{request.method} {request.url.path}")
+
+    def _respond(self, request: httpx.Request, status: int, rows: list[dict]) -> httpx.Response:
+        if request.headers.get("accept") == OBJECT_MEDIA_TYPE:
+            if len(rows) != 1:
+                raise PostgrestError(406, "PGRST116", "JSON object requested, multiple (or no) rows returned",
+                                     f"The result contains {len(rows)} rows")
+            return httpx.Response(200, json=rows[0])
+        prefer = request.headers.get("prefer", "")
+        if request.method != "GET" and "return=representation" not in prefer:
+            return httpx.Response(204 if request.method != "POST" else 201)
+        return httpx.Response(status, json=rows)
+
+    # ----- reading ------------------------------------------------------
+
+    def _parse_filter(self, table_name: str, name: str, expression: str):
+        if name in ("or", "and"):
+            return self._logic_tree(table_name, name, expression)
+        return self._column_filter(table_name, name, expression)
+
+    def _logic_tree(self, table_name: str, operator: str, expression: str):
+        # Without negation a NULL comparison can count as false, since only a
+        # true result selects a row. A negated tree would need three-valued logic.
+        if not (expression.startswith("(") and expression.endswith(")")):
+            raise PostgrestError(400, "PGRST100", f"failed to parse logic tree ({expression})")
+        parts = [self._logic_item(table_name, item) for item in _split_top_level(expression[1:-1])]
+        combine = all if operator == "and" else any
+
+        def predicate(row: dict) -> bool:
+            return combine(part(row) for part in parts)
+
+        return predicate
+
+    def _logic_item(self, table_name: str, item: str):
+        if item.startswith(("not.and(", "not.or(")):
+            raise UnsupportedRequest(f"negated logic tree {item}")
+        for operator in ("and", "or"):
+            if item.startswith(operator + "("):
+                return self._logic_tree(table_name, operator, item[len(operator):])
+        column, _, expression = item.partition(".")
+        return self._column_filter(table_name, column, expression, quoted_values=True)
+
+    def _column_filter(self, table_name: str, column: str, expression: str, quoted_values: bool = False):
+        self._require_column(table_name, column)
+        if "\x00" in expression:
+            raise UnsupportedRequest("a NUL character in a filter value")
+        column_type = SCHEMA[table_name].columns[column]
+        negate = expression.startswith("not.")
+        operator, _, operand = expression.removeprefix("not.").partition(".")
+        if operator == "in":
+            if not (operand.startswith("(") and operand.endswith(")")):
+                raise PostgrestError(400, "PGRST100", f"failed to parse filter (in.{operand})")
+            values = {_to_type(column_type, _unquote(value)) for value in _split_top_level(operand[1:-1])}
+
+            def test(value):
+                return value in values
+        elif operator == "is":
+            if operand != "null":
+                raise UnsupportedRequest(f"is.{operand}")
+
+            def test(value):
+                return value is None
+        elif operator in COMPARISONS:
+            wanted = _to_type(column_type, _unquote(operand) if quoted_values else operand)
+            compare = COMPARISONS[operator]
+
+            def test(value):
+                return compare(value, wanted)
+        else:
+            raise UnsupportedRequest(f"filter operator {operator}")
+
+        def predicate(row: dict) -> bool:
+            value = row[column]
+            # SQL comparisons with NULL are never true, negated or not.
+            if value is None and operator != "is":
+                return False
+            return test(value) != negate
+
+        return predicate
+
+    def _order(self, table_name: str, rows: list[dict], order: str | None) -> list[dict]:
+        if not order:
+            return rows
+        for term in reversed(order.split(",")):
+            column, *modifiers = term.split(".")
+            self._require_column(table_name, column)
+            descending = "desc" in modifiers
+            nulls_first = "nullsfirst" in modifiers or (descending and "nullslast" not in modifiers)
+            present = sorted((row for row in rows if row[column] is not None),
+                             key=lambda row: row[column], reverse=descending)
+            missing = [row for row in rows if row[column] is None]
+            rows = missing + present if nulls_first else present + missing
+        return rows
+
+    def _project(self, table_name: str, rows: list[dict], select: str) -> list[dict]:
+        result = [{} for _ in rows]
+        for item in _split_top_level(select):
+            item = item.strip()
+            if any(marker in item for marker in UNSUPPORTED_SELECT_MARKERS):
+                raise UnsupportedRequest(f"select item {item}")
+            if item == "*":
+                for output, row in zip(result, rows):
+                    output.update(row)
+            elif "(" in item and item.endswith(")"):
+                relation, _, columns = item[:-1].partition("(")
+                link = next((column for column, target in SCHEMA[table_name].references.items()
+                             if target == relation), None)
+                if link is None and relation in SCHEMA and table_name in SCHEMA[relation].references.values():
+                    raise UnsupportedRequest(f"one-to-many embedding of {relation} in {table_name}")
+                if link is None:
+                    raise PostgrestError(400, "PGRST200", f"Could not find a relationship between "
+                                         f"'{table_name}' and '{relation}' in the schema cache")
+                for output, row in zip(result, rows):
+                    target = next((other for other in self.tables[relation] if other["id"] == row[link]), None)
+                    output[relation] = None if target is None else self._project(relation, [target], columns)[0]
+            else:
+                self._require_column(table_name, item)
+                for output, row in zip(result, rows):
+                    output[item] = row[item]
+        return json.loads(json.dumps(result))
+
+    def _require_column(self, table_name: str, column: str) -> None:
+        if column not in SCHEMA[table_name].columns:
+            raise PostgrestError(400, "42703", f"column {table_name}.{column} does not exist")
+
+    # ----- writing ------------------------------------------------------
+
+    def _insert_all(self, table_name: str, new_rows: list[dict]) -> list[dict]:
+        # Check every row before storing any, so a failed insert changes nothing.
+        prepared = []
+        for new_row in new_rows:
+            row = self._with_defaults(table_name, self._coerce(table_name, new_row, inserting=True))
+            self._check_row(table_name, row, pending=prepared)
+            prepared.append(row)
+        for row in prepared:
+            self.tables[table_name].append(row)
+        for row in prepared:
+            self._after_insert(table_name, row)
+        return prepared
+
+    def _insert(self, table_name: str, row: dict) -> dict:
+        try:
+            return dict(self._insert_all(table_name, [row])[0])
+        except PostgrestError as error:
+            raise AssertionError(f"{error.code}: {error.message}") from error
+
+    def _update_rows(self, table_name: str, rows: list[dict], changes: dict) -> None:
+        # Check every changed row before changing any, so a failed update changes nothing.
+        values = self._coerce(table_name, changes, inserting=False)
+        candidates = [{**row, **values} for row in rows]
+        for row, candidate in zip(rows, candidates):
+            self._check_row(table_name, candidate, ignore=row)
+        for row, candidate in zip(rows, candidates):
+            row.update(candidate)
+
+    def _coerce(self, table_name: str, values: dict, inserting: bool) -> dict:
+        table = SCHEMA[table_name]
+        coerced = {}
+        for column, value in values.items():
+            if column not in table.columns:
+                raise PostgrestError(400, "PGRST204",
+                                     f"Could not find the '{column}' column of '{table_name}' in the schema cache")
+            column_type = table.columns[column]
+            if column_type == "identity":
+                message = (f'cannot insert a non-DEFAULT value into column "{column}"' if inserting
+                           else f'column "{column}" can only be updated to DEFAULT')
+                raise PostgrestError(400, "428C9", message)
+            coerced[column] = None if value is None else _to_type(column_type, value)
+        return coerced
+
+    def _with_defaults(self, table_name: str, row: dict) -> dict:
+        table = SCHEMA[table_name]
+        complete = {}
+        for column, column_type in table.columns.items():
+            if column in row:
+                complete[column] = row[column]
+            elif column_type == "identity":
+                complete[column] = self._next_identity[table_name]
+                self._next_identity[table_name] += 1
+            elif column_type == "timestamptz":
+                complete[column] = self._now()
+            else:
+                complete[column] = table.defaults.get(column)
+        return complete
+
+    def _check_row(self, table_name: str, row: dict, ignore: dict | None = None,
+                   pending: list[dict] | None = None) -> None:
+        table = SCHEMA[table_name]
+        for column in table.not_null:
+            if row[column] is None:
+                raise PostgrestError(400, "23502", f'null value in column "{column}" of relation "{table_name}" '
+                                     "violates not-null constraint")
+        for column, allowed in table.checks.items():
+            if row[column] is not None and row[column] not in allowed:
+                raise PostgrestError(400, "23514", f'new row for relation "{table_name}" violates check '
+                                     f'constraint "{table_name}_{column}_check"')
+        for column, target in table.references.items():
+            if row[column] is not None and not any(other["id"] == row[column] for other in self.tables[target]):
+                raise PostgrestError(409, "23503", f'insert or update on table "{table_name}" violates foreign key '
+                                     f'constraint "{table_name}_{column}_fkey"')
+        others = [other for other in self.tables[table_name] + (pending or []) if other is not ignore]
+        for key in table.unique:
+            values = tuple(row[column] for column in key)
+            if None in values:
+                continue
+            if any(tuple(other[column] for column in key) == values for other in others):
+                name = f"{table_name}_pkey" if key == ("id",) else f"{table_name}_{'_'.join(key)}_key"
+                raise PostgrestError(409, "23505", f'duplicate key value violates unique constraint "{name}"')
+
+    def _after_insert(self, table_name: str, row: dict) -> None:
+        # Mirrors handle_new_swipe() in schema.sql: a like that is returned
+        # creates one match, stored with the smaller user id first.
+        if table_name != "swipes" or row["direction"] != "like":
+            return
+        if row["swiper_id"] is None or row["swiped_id"] is None:
+            return
+        returned = any(swipe["swiper_id"] == row["swiped_id"] and swipe["swiped_id"] == row["swiper_id"]
+                       and swipe["direction"] == "like" for swipe in self.tables["swipes"])
+        if not returned:
+            return
+        user1_id, user2_id = sorted((row["swiper_id"], row["swiped_id"]))
+        if not self.rows("matches", user1_id=user1_id, user2_id=user2_id):
+            self._insert_all("matches", [{"user1_id": user1_id, "user2_id": user2_id}])
+
+    def _now(self) -> str:
+        self._clock += timedelta(seconds=1)
+        return self._clock.isoformat()
+
+
+def _to_type(column_type: str, value):
+    if column_type == "uuid":
+        try:
+            return str(uuid.UUID(str(value)))
+        except ValueError:
+            raise PostgrestError(400, "22P02", f'invalid input syntax for type uuid: "{value}"') from None
+    if column_type in ("identity", "bigint"):
+        # PostgreSQL reads a JSON number such as 1.5 or 2.0 as bigint text, which it refuses
+        if isinstance(value, (bool, float)):
+            raise PostgrestError(400, "22P02", f'invalid input syntax for type bigint: "{value}"')
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise PostgrestError(400, "22P02", f'invalid input syntax for type bigint: "{value}"') from None
+    # PostgreSQL stores the JSON text of a non-string value in a text column.
+    text = value if isinstance(value, str) else json.dumps(value)
+    if "\x00" in text:
+        raise PostgrestError(400, "22P05", "unsupported Unicode escape sequence",
+                             "\\u0000 cannot be converted to text.")
+    return text
+
+
+def _split_top_level(text: str) -> list[str]:
+    """Splits on commas that are outside parentheses and double quotes."""
+    parts, current, depth, quoted, escaped = [], [], 0, False, False
+    for character in text:
+        if escaped:
+            escaped = False
+        elif quoted and character == "\\":
+            escaped = True
+        elif character == '"':
+            quoted = not quoted
+        elif not quoted and character == "(":
+            depth += 1
+        elif not quoted and character == ")":
+            depth -= 1
+        elif not quoted and depth == 0 and character == ",":
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(character)
+    parts.append("".join(current))
+    return parts
+
+
+def _unquote(value: str) -> str:
+    """Removes the double quotes around a value and the backslashes that escape its characters."""
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        return re.sub(r"\\(.)", r"\1", value[1:-1])
+    return value

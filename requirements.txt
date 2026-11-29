@@ -1,4 +1,4 @@
-python-dotenv
-fastapi
-uvicorn
-supabase
+python-dotenv==1.2.4
+fastapi==0.165.0
+uvicorn==0.55.0
+supabase==2.34.1

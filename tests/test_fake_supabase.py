@@ -1,0 +1,129 @@
+"""Checks that the in-memory Supabase answers like PostgREST for the features the app uses.
+
+It also checks the one place where the fake differs on purpose, the secret key
+check, and that requests it does not implement fail loudly.
+"""
+import httpx
+import pytest
+from postgrest.exceptions import APIError
+from supabase import create_client
+from supabase.lib.client_options import SyncClientOptions
+
+import backend.database as database
+from fake_supabase import UnsupportedRequest
+
+
+@pytest.fixture
+def db():
+    return database.supabase
+
+
+def error_code(call):
+    with pytest.raises(APIError) as caught:
+        call()
+    return caught.value.code
+
+
+def test_filters_order_and_limit(db, fake, alice, bob, carol):
+    rows = db.table("profiles").select("username").not_.in_("id", [alice.id]).order("username", desc=True).execute()
+    assert rows.data == [{"username": "carol"}, {"username": "bob"}]
+    rows = db.table("profiles").select("username").in_("id", [alice.id, carol.id]).order("username").limit(1).execute()
+    assert rows.data == [{"username": "alice"}]
+    either = f"and(username.eq.alice,id.eq.{alice.id}),and(username.eq.bob,id.eq.{carol.id})"
+    assert db.table("profiles").select("username").or_(either).execute().data == [{"username": "alice"}]
+    odd = fake.add_user("odd@example.com", "a,b(c)")
+    assert db.table("profiles").select("id").eq("username", "a,b(c)").execute().data == [{"id": odd.id}]
+
+
+def test_in_lists_with_quotes_commas_and_backslashes(db, fake):
+    names = ['say "hi"', 'x"y,z', "a,b", "back\\slash", "(paren)"]
+    for number, name in enumerate(names):
+        fake.add_user(f"user{number}@example.com", name)
+    rows = db.table("profiles").select("username").in_("username", names).execute().data
+    assert sorted(row["username"] for row in rows) == sorted(names)
+
+
+def test_single_row_responses(db, alice):
+    assert db.table("profiles").select("username").eq("id", alice.id).single().execute().data == {"username": "alice"}
+    missing = db.table("profiles").select("*").eq("username", "nobody")
+    assert error_code(lambda: missing.single().execute()) == "PGRST116"
+    assert db.table("profiles").select("*").eq("username", "nobody").maybe_single().execute() is None
+
+
+def test_constraint_errors_use_postgresql_codes(db, fake, alice, bob):
+    swipe = {"swiper_id": alice.id, "swiped_id": bob.id, "direction": "like"}
+    db.table("swipes").insert(swipe).execute()
+    assert error_code(lambda: db.table("swipes").insert(swipe).execute()) == "23505"
+    assert error_code(lambda: db.table("swipes").insert({**swipe, "swiped_id": alice.id, "direction": "maybe"})
+                      .execute()) == "23514"
+    assert error_code(lambda: db.table("swipes").insert({"swiper_id": bob.id, "swiped_id": alice.id})
+                      .execute()) == "23502"
+    unknown = "00000000-0000-4000-8000-000000000000"
+    assert error_code(lambda: db.table("swipes").insert({**swipe, "swiped_id": unknown}).execute()) == "23503"
+    assert error_code(lambda: db.table("swipes").insert({**swipe, "swiped_id": "bob"}).execute()) == "22P02"
+    assert error_code(lambda: db.table("swipes").insert({**swipe, "id": 99}).execute()) == "428C9"
+    assert error_code(lambda: db.table("swipes").insert({**swipe, "colour": "red"}).execute()) == "PGRST204"
+    assert len(fake.rows("swipes")) == 1
+
+
+def test_values_postgresql_cannot_store_are_refused(db, alice):
+    skill = db.table("skills").insert({"name": "Go"}).execute().data[0]
+    assert error_code(lambda: db.table("skills").insert({"name": "a\x00b"}).execute()) == "22P05"
+    for number in (1.5, float(skill["id"])):
+        row = {"user_id": alice.id, "skill_id": number, "type": "teach"}
+        assert error_code(lambda: db.table("user_skills").insert(row).execute()) == "22P02"
+
+
+def test_returned_like_creates_a_match_like_the_trigger(db, fake, alice, bob):
+    db.table("swipes").insert({"swiper_id": bob.id, "swiped_id": alice.id, "direction": "like"}).execute()
+    db.table("swipes").insert({"swiper_id": alice.id, "swiped_id": bob.id, "direction": "like"}).execute()
+    assert [(m["user1_id"], m["user2_id"]) for m in fake.rows("matches")] == [tuple(sorted([alice.id, bob.id]))]
+
+
+def test_embedded_skill_names(db, fake, alice):
+    skill = fake.insert("skills", {"name": "Go"})
+    fake.insert("user_skills", {"user_id": alice.id, "skill_id": skill["id"], "type": "teach"})
+    rows = db.table("user_skills").select("type, skills(name)").eq("user_id", alice.id).execute().data
+    assert rows == [{"type": "teach", "skills": {"name": "Go"}}]
+
+
+def test_requests_without_the_secret_key_are_refused(fake, settings):
+    # Real PostgREST answers the publishable key with no rows, since row level
+    # security hides them all. The fake refuses it, so using the wrong key fails loudly.
+    with httpx.Client(transport=fake) as http:
+        public = create_client(settings["SUPABASE_URL"], settings["SUPABASE_PUBLISHABLE_KEY"],
+                               options=SyncClientOptions(httpx_client=http))
+        assert error_code(lambda: public.table("profiles").select("*").execute()) == "42501"
+
+
+UNSUPPORTED = {
+    "upsert": lambda db: db.table("skills").upsert({"name": "Go"}),
+    "upsert on a column": lambda db: db.table("skills").upsert({"name": "Go"}, on_conflict="name"),
+    "bulk insert": lambda db: db.table("skills").insert([{"name": "Go"}, {"name": "Rust"}]),
+    "delete with cascades": lambda db: db.table("profiles").delete().eq("username", "alice"),
+    "row count": lambda db: db.table("profiles").select("*", count="exact"),
+    "alias": lambda db: db.table("profiles").select("name:username"),
+    "cast": lambda db: db.table("profiles").select("username::text"),
+    "json path": lambda db: db.table("profiles").select("bio->>x"),
+    "join hint": lambda db: db.table("user_skills").select("type, skills!inner(name)"),
+    "one-to-many embedding": lambda db: db.table("skills").select("name, user_skills(type)"),
+    "embedded filter": lambda db: db.table("user_skills").select("type, skills(name)").eq("skills.name", "Go"),
+    "negated logic tree": lambda db: db.table("profiles").select("*").or_(
+        "bio.is.null,not.and(username.eq.a,bio.eq.b)"),
+    "pattern filter": lambda db: db.table("profiles").select("*").like("username", "a%"),
+    "NUL in a filter": lambda db: db.table("profiles").select("*").eq("username", "a\x00b"),
+}
+
+
+@pytest.mark.parametrize("request_builder", UNSUPPORTED.values(), ids=UNSUPPORTED.keys())
+def test_unsupported_requests_fail_loudly(db, alice, request_builder):
+    with pytest.raises(UnsupportedRequest):
+        request_builder(db).execute()
+
+
+def test_negated_top_level_logic_trees_fail_loudly(fake, settings):
+    key = settings["SUPABASE_SECRET_KEY"]
+    with httpx.Client(transport=fake, base_url=settings["SUPABASE_URL"]) as http, \
+            pytest.raises(UnsupportedRequest):
+        http.get("/rest/v1/profiles?not.or=(username.eq.a,bio.is.null)",
+                 headers={"apikey": key, "Authorization": f"Bearer {key}"})
