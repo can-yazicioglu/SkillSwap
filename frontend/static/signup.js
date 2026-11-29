@@ -16,7 +16,8 @@ form.addEventListener("submit", async (e) => {
     showError("username", "Please enter a username");
     hasError = true;
   } else if (username.length < 3) {
-    showError("password", "Username must be at least 3 characters long");
+    showError("username", "Username must be at least 3 characters long");
+    hasError = true;
   }
 
   if (!email) {

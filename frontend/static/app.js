@@ -34,9 +34,10 @@ async function redirectIfLoggedIn() {
 async function api(endpoint, method = "GET", body = null) {
   const { data: { session } } = await supabase.auth.getSession();
 
+  // Throw instead of returning nothing, so a caller cannot mistake this for a success
   if (!session) {
     window.location.href = '/login';
-    return;
+    throw new Error("Please log in again");
   }
 
   const options = {
@@ -51,17 +52,27 @@ async function api(endpoint, method = "GET", body = null) {
 
   try {
     const response = await fetch(API_BASE + endpoint, options);
-    const data = await response.json();
 
     if (!response.ok) {
-      throw new Error(data.detail || data.message || "Something went wrong");
+      const data = await response.json().catch(() => null);
+      throw new Error(errorMessage(data, response.status));
     }
 
-    return data
+    return await response.json();
   } catch (error) {
     console.error(`API Error [${method} ${endpoint}]:`, error);
     throw error;
   }
+}
+
+// FastAPI errors carry a "detail" string, or a list of problems when the
+// request body is not valid. A crash may not send JSON at all.
+function errorMessage(data, status) {
+  const detail = data?.detail;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail) && typeof detail[0]?.msg === "string") return detail[0].msg;
+  if (typeof data?.message === "string") return data.message;
+  return `Something went wrong (error ${status})`;
 }
 
 // --- UI Helper Functions ---

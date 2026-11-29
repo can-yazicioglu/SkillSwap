@@ -3,6 +3,9 @@ import { api, requireLogin } from './app.js';
 await requireLogin();
 
 let currentId, currentUsername, matchRequest;
+// True until a profile is shown and while a swipe is being saved, so a click
+// before the first profile does nothing and a double click saves one swipe
+let swiping = true;
 
 const card = document.getElementById("swipe-card");
 const avatar = document.getElementById("profile-avatar");
@@ -13,6 +16,7 @@ const learnSkillsContainer = document.getElementById("learn-skills");
 const passBtn = document.getElementById("btn-pass");
 const likeBtn = document.getElementById("btn-like");
 const matchOverlay = document.getElementById("match-overlay");
+const matchChatLink = document.getElementById("match-chat-link");
 const keepSwipingBtn = document.getElementById("btn-keep-swiping");
 
 function createSkillTag(skill, type) {
@@ -65,20 +69,47 @@ function showNoMoreProfiles() {
   likeBtn.disabled = true;
 }
 
-async function goToNextProfile(swiped_id, direction) {
-  console.log(swiped_id, direction);
+// Loads the next profile, after which clicks count again. If loading fails, the
+// buttons are turned off, since there is no profile on the card to swipe on.
+async function showNextProfile() {
+  try {
+    await loadProfile();
+    swiping = false;
+  } catch (err) {
+    nameEl.textContent = "Could not load a profile";
+    passBtn.disabled = true;
+    likeBtn.disabled = true;
+    showAlert(err.message, 'error');
+  }
+}
+
+// Saves the swipe and shows the next profile. matchedUsername is set when this
+// like completes a match, which is announced once the like has been saved.
+async function goToNextProfile(swiped_id, direction, matchedUsername = null) {
+  let saved = false;
   try {
     await api('/swipe', 'POST', {
       swiped_id,
       direction
     });
+    saved = true;
   } catch (err) {
     showAlert(err.message, 'error');
   }
-  await loadProfile();
+  if (saved && matchedUsername) showMatch(matchedUsername);
+  await showNextProfile();
+}
+
+function showMatch(username) {
+  const matchDesc = document.getElementById("match-desc");
+  matchDesc.textContent = `You and ${username} can now message each other`;
+  matchChatLink.href = `/chat?username=${encodeURIComponent(username)}`;
+  matchOverlay.classList.add("show");
 }
 
 function handlePass() {
+  if (swiping) return;
+  swiping = true;
   card.classList.add("swipe-left");
 
   setTimeout(() => {
@@ -88,28 +119,23 @@ function handlePass() {
 }
 
 function handleLike() {
+  if (swiping) return;
+  swiping = true;
   card.classList.add("swipe-right");
 
   setTimeout(() => {
     card.classList.remove("swipe-right");
-
-    if (matchRequest) {
-      const matchDesc = document.getElementById("match-desc");
-      matchDesc.textContent = `You and ${currentUsername} can now message each other`;
-      matchOverlay.classList.add("show");
-    }
-
-    goToNextProfile(currentId, "like");
+    goToNextProfile(currentId, "like", matchRequest ? currentUsername : null);
   }, 300);
 }
 
+// The like was saved before the popup opened, so this only closes it
 function closeMatchPopup() {
   matchOverlay.classList.remove("show");
-  goToNextProfile();
 }
 
 passBtn.addEventListener("click", handlePass);
 likeBtn.addEventListener("click", handleLike);
 keepSwipingBtn.addEventListener("click", closeMatchPopup);
 
-await loadProfile();
+await showNextProfile();
