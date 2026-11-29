@@ -1,0 +1,203 @@
+-- Checks for schema.sql on PostgreSQL. tests/test_schema.py loads
+-- supabase_stub.sql, before_schema.sql and schema.sql into an empty database
+-- and then runs this file. Every failed check raises an error, which stops psql.
+--
+-- User ids: ...0001 early.bird, ...00a1 alice, ...00b2 bob, ...00c3 carol, ...00d4 dan
+
+-- The backfill gave the account that existed before the schema a profile
+do $$
+begin
+    assert (select username from profiles where id = '00000000-0000-4000-8000-000000000001') = 'early.bird',
+        'the backfill did not create a profile for an existing account';
+end $$;
+
+-- Signing up creates a profile named after the chosen username, or else the email
+insert into auth.users (id, email, raw_user_meta_data) values
+    ('00000000-0000-4000-8000-0000000000a1', 'alice@example.com', '{"username": "alice"}'),
+    ('00000000-0000-4000-8000-0000000000b2', 'bob.smith@example.com', '{}'),
+    ('00000000-0000-4000-8000-0000000000c3', 'carol@example.com', '{"username": "carol"}');
+
+do $$
+begin
+    assert (select username from profiles where id = '00000000-0000-4000-8000-0000000000a1') = 'alice',
+        'signing up did not use the chosen username';
+    assert (select username from profiles where id = '00000000-0000-4000-8000-0000000000b2') = 'bob.smith',
+        'signing up without a username did not use the name from the email';
+    assert (select bio from profiles where id = '00000000-0000-4000-8000-0000000000a1') = '',
+        'a new profile does not start with an empty bio';
+end $$;
+
+-- A like becomes a match only when it is returned. Each pair is stored once,
+-- with the smaller id first, whoever liked first.
+insert into swipes (swiper_id, swiped_id, direction)
+values ('00000000-0000-4000-8000-0000000000b2', '00000000-0000-4000-8000-0000000000a1', 'like');
+
+do $$
+begin
+    assert (select count(*) from matches) = 0, 'a like that was not returned created a match';
+end $$;
+
+insert into swipes (swiper_id, swiped_id, direction) values
+    ('00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000b2', 'like'),
+    ('00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000c3', 'like'),
+    ('00000000-0000-4000-8000-0000000000c3', '00000000-0000-4000-8000-0000000000a1', 'like');
+
+do $$
+begin
+    assert (select count(*) from matches) = 2, 'two returned likes did not create exactly two matches';
+    assert exists (select 1 from matches where user1_id = '00000000-0000-4000-8000-0000000000a1'
+                   and user2_id = '00000000-0000-4000-8000-0000000000b2'), 'the alice and bob match is missing';
+    assert exists (select 1 from matches where user1_id = '00000000-0000-4000-8000-0000000000a1'
+                   and user2_id = '00000000-0000-4000-8000-0000000000c3'), 'the alice and carol match is missing';
+end $$;
+
+-- A pass is never part of a match, before or after the like
+insert into swipes (swiper_id, swiped_id, direction) values
+    ('00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-0000000000b2', 'like'),
+    ('00000000-0000-4000-8000-0000000000b2', '00000000-0000-4000-8000-000000000001', 'pass'),
+    ('00000000-0000-4000-8000-0000000000c3', '00000000-0000-4000-8000-0000000000b2', 'pass'),
+    ('00000000-0000-4000-8000-0000000000b2', '00000000-0000-4000-8000-0000000000c3', 'like');
+
+do $$
+begin
+    assert (select count(*) from matches) = 2, 'a like answered with a pass created a match';
+end $$;
+
+-- Each user can swipe on someone once, only with like or pass, and skills are
+-- stored once by name and linked as teach or learn
+insert into skills (name) values ('Guitar');
+
+do $$
+begin
+    begin
+        insert into swipes (swiper_id, swiped_id, direction)
+        values ('00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000b2', 'pass');
+        raise exception 'a second swipe on the same user was accepted';
+    exception when unique_violation then
+        null;
+    end;
+    begin
+        insert into swipes (swiper_id, swiped_id, direction)
+        values ('00000000-0000-4000-8000-0000000000c3', '00000000-0000-4000-8000-000000000001', 'maybe');
+        raise exception 'a swipe direction other than like or pass was accepted';
+    exception when check_violation then
+        null;
+    end;
+    begin
+        insert into skills (name) values ('Guitar');
+        raise exception 'the same skill name was stored twice';
+    exception when unique_violation then
+        null;
+    end;
+    begin
+        insert into user_skills (user_id, skill_id, type)
+        select '00000000-0000-4000-8000-0000000000a1', id, 'master' from skills where name = 'Guitar';
+        raise exception 'a skill type other than teach or learn was accepted';
+    exception when check_violation then
+        null;
+    end;
+end $$;
+
+-- Deleting an account removes its profile and everything that refers to it
+insert into user_skills (user_id, skill_id, type)
+select '00000000-0000-4000-8000-0000000000c3', id, 'teach' from skills where name = 'Guitar';
+insert into messages (sender_id, receiver_id, content)
+values ('00000000-0000-4000-8000-0000000000c3', '00000000-0000-4000-8000-0000000000a1', 'Hi Alice');
+delete from auth.users where id = '00000000-0000-4000-8000-0000000000c3';
+
+do $$
+declare
+    carol constant uuid := '00000000-0000-4000-8000-0000000000c3';
+begin
+    assert not exists (select 1 from profiles where id = carol), 'the deleted account kept its profile';
+    assert not exists (select 1 from user_skills where user_id = carol), 'the deleted account kept its skills';
+    assert not exists (select 1 from swipes where carol in (swiper_id, swiped_id)), 'swipes outlived the account';
+    assert not exists (select 1 from matches where carol in (user1_id, user2_id)), 'a match outlived the account';
+    assert not exists (select 1 from messages where carol in (sender_id, receiver_id)),
+        'messages outlived the account';
+    assert exists (select 1 from skills where name = 'Guitar'), 'a shared skill was deleted with one account';
+end $$;
+
+-- Row level security is on for every table and no policy opens one up. So
+-- roles that may read and write every table, like the role behind Supabase's
+-- publishable key, still see and change no rows. Only the secret key, which
+-- bypasses row level security, reaches the data.
+do $$
+begin
+    assert (select count(*) from pg_class
+            where relnamespace = 'public'::regnamespace and relrowsecurity
+              and relname in ('profiles', 'skills', 'user_skills', 'swipes', 'matches', 'messages')) = 6,
+        'row level security is not enabled on every table';
+    assert not exists (select 1 from pg_policies where schemaname = 'public'),
+        'a row level security policy opens a table';
+end $$;
+
+set role pg_read_all_data;
+
+do $$
+begin
+    assert (select count(*) from profiles) = 0, 'a role without a policy can read profiles';
+    assert (select count(*) from messages) = 0, 'a role without a policy can read messages';
+end $$;
+
+reset role;
+set role pg_write_all_data;
+
+do $$
+begin
+    insert into skills (name) values ('Lockpicking');
+    raise exception 'a role without a policy can insert rows';
+exception when insufficient_privilege then
+    if sqlerrm not like '%row-level security%' then
+        raise;
+    end if;
+end $$;
+
+-- An update or delete that row level security blocks changes no rows and raises no error
+do $$
+declare
+    changed integer;
+begin
+    update profiles set bio = 'changed';
+    get diagnostics changed = row_count;
+    assert changed = 0, 'a role without a policy can update profiles';
+    delete from swipes;
+    get diagnostics changed = row_count;
+    assert changed = 0, 'a role without a policy can delete swipes';
+end $$;
+
+reset role;
+
+do $$
+begin
+    assert not exists (select 1 from profiles where bio = 'changed'), 'a blocked update changed a profile';
+    assert (select count(*) from swipes) = 4, 'a blocked delete removed swipes';
+end $$;
+
+-- schema.sql can be run again: it keeps the data and does not add a second
+-- copy of either trigger
+\ir ../../schema.sql
+
+do $$
+begin
+    assert (select count(*) from profiles) = 3, 'running schema.sql again changed the profiles';
+    assert (select count(*) from swipes) = 4, 'running schema.sql again changed the swipes';
+    assert (select count(*) from matches) = 1, 'running schema.sql again changed the matches';
+    assert (select count(*) from pg_trigger where tgname in ('on_auth_user_created', 'on_swipe_created')) = 2,
+        'running schema.sql again duplicated a trigger';
+end $$;
+
+insert into auth.users (id, email, raw_user_meta_data)
+values ('00000000-0000-4000-8000-0000000000d4', 'dan@example.com', '{"username": "dan"}');
+insert into swipes (swiper_id, swiped_id, direction) values
+    ('00000000-0000-4000-8000-0000000000d4', '00000000-0000-4000-8000-0000000000b2', 'like'),
+    ('00000000-0000-4000-8000-0000000000b2', '00000000-0000-4000-8000-0000000000d4', 'like');
+
+do $$
+begin
+    assert (select username from profiles where id = '00000000-0000-4000-8000-0000000000d4') = 'dan',
+        'signing up stopped working after running schema.sql again';
+    assert exists (select 1 from matches where user1_id = '00000000-0000-4000-8000-0000000000b2'
+                   and user2_id = '00000000-0000-4000-8000-0000000000d4'),
+        'matching stopped working after running schema.sql again';
+end $$;
