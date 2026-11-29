@@ -1,8 +1,10 @@
 # SkillSwap
 
+[![Tests](https://github.com/can-yazicioglu/SkillSwap/actions/workflows/tests.yml/badge.svg)](https://github.com/can-yazicioglu/SkillSwap/actions/workflows/tests.yml)
+
 A university team project that matches people who want to teach a skill with people who want to learn one. Built with FastAPI, Supabase and vanilla JavaScript.
 
-[Features](#features) · [Setup](#setup) · [Security work](#security-review-and-remediation) · [My contribution](#what-i-worked-on)
+[Features](#features) · [Setup](#setup) · [Tests](#tests) · [Security work](#security-review-and-remediation) · [My contribution](#what-i-worked-on)
 
 ![SkillSwap demo](docs/demo.gif)
 
@@ -33,6 +35,7 @@ Someone who plays guitar but wants to learn Python, and someone who codes but wa
 **Under the hood**
 
 - A FastAPI REST API where every `/api` route is guarded by a dependency that validates the caller's Supabase JWT via `HTTPBearer`
+- Request bodies are validated with Pydantic models, and malformed input, unknown users, missing profiles and repeated swipes get a clear 4xx error instead of a server error
 - Supabase (PostgreSQL) backing auth, profiles, skills, swipes, matches and messages
 - A frontend written in plain JavaScript ES modules with no framework, plus a shared `app.js` that provides the authenticated fetch wrapper, toast alerts, inline form errors, initials based avatars and a responsive hamburger navbar
 - Static pages served directly by FastAPI, including a custom 404 page
@@ -52,10 +55,11 @@ This work is a focused review of those behaviours, not a claim that the entire a
 
 | Layer    | Tech                                       |
 |----------|--------------------------------------------|
-| Backend  | Python 3, FastAPI, Uvicorn                 |
+| Backend  | Python 3.11+, FastAPI, Uvicorn             |
 | Database | Supabase (PostgreSQL)                      |
 | Auth     | Supabase Auth (JWT)                        |
 | Frontend | HTML, CSS, vanilla JavaScript (ES modules) |
+| Tests    | pytest, Playwright, PostgreSQL 16          |
 
 ## Project structure
 
@@ -67,7 +71,9 @@ backend/
 frontend/
   templates/            HTML pages
   static/               JavaScript modules, styles and assets
-requirements.txt
+tests/                  API, browser and database schema tests
+requirements.txt        direct runtime dependencies, pinned
+requirements-dev.txt    test dependencies
 ```
 
 ## Setup
@@ -88,6 +94,8 @@ SUPABASE_SECRET_KEY=
 
 **3. Install and run**
 
+You need Python 3.11 or newer.
+
 ```bash
 git clone https://github.com/can-yazicioglu/SkillSwap.git
 cd SkillSwap
@@ -103,12 +111,35 @@ On Windows, activate the virtual environment with `venv\Scripts\activate` instea
 
 The app is then available at http://127.0.0.1:8000
 
+## Tests
+
+The tests run the real app against an in-memory stand-in for Supabase, so they need no Supabase project, `.env` file or internet connection.
+
+```bash
+pip install -r requirements-dev.txt
+python -m playwright install chromium
+python -m pytest
+```
+
+- `tests/test_matching.py`, `tests/test_messages.py` and `tests/test_profiles.py` cover the swipe queue, mutual matches, chat access and profiles through the API
+- `tests/test_api.py` covers authentication, the pages, the 404 page and what `/config` shares
+- `tests/test_browser.py` drives the pages in Chromium: the swipe buttons, the match popup, chat, the signup form, error messages and safe display of user content
+- `tests/test_schema.py` loads `schema.sql` into PostgreSQL and checks the signup and match triggers, constraints, cascading deletes, row level security and that a database superuser can run the script twice
+
+The schema test needs `psql` and a PostgreSQL server where it may create a throwaway database. It is skipped unless `SKILLSWAP_TEST_POSTGRES=1` is set, with the standard `PG*` variables pointing at the server:
+
+```bash
+SKILLSWAP_TEST_POSTGRES=1 PGHOST=localhost PGUSER=postgres PGPASSWORD=postgres python -m pytest tests/test_schema.py
+```
+
+GitHub Actions runs every test, including the schema test, on Python 3.11 to 3.14 for every push to main and every pull request.
+
 ## Roadmap
 
 - [ ] Real time chat updates instead of loading the conversation on page load
 - [ ] Skill based ranking of the swipe queue rather than returning the first available profile
 - [x] An environment aware API base URL so the app can be deployed
-- [ ] Automated tests for the matching logic
+- [x] Automated tests for the matching logic
 
 ## What I worked on
 

@@ -1,0 +1,30 @@
+# Changelog
+
+## Unreleased
+
+### Added
+
+- Automated tests. API tests run the app against an in-memory stand-in for Supabase and cover the swipe queue, matching, chat and profiles. Browser tests drive the pages in Chromium, and schema tests run `schema.sql` on PostgreSQL (version 16 in CI).
+- A GitHub Actions workflow that runs every test on Python 3.11 to 3.14.
+- `requirements-dev.txt` for the test tools. `requirements.txt` now pins the direct dependencies to exact versions, which need Python 3.11 or newer.
+
+### Changed
+
+- Skill names can have at most 100 characters, and the profile page stops at that length.
+
+### Fixed
+
+- After a match, Keep Swiping sent an empty swipe and showed an error, and Send a Message opened the chat page without the matched user, so it could not load.
+- The match popup opened before the like was saved, so a like that failed could still announce a match.
+- A double click on Like or Pass sent the swipe twice, and the second one showed an error. A click before the first profile appeared sent a swipe without a user.
+- A swipe saved without a user, which the old API allowed, broke the swipe queue for that user. The queue now ignores such swipes.
+- When the next profile could not be loaded, the card kept showing "Loading..." with no message. It now shows the error.
+- A like sent after the session had ended could open the match popup while the page went to the login page.
+- Unknown usernames, swipes on unknown users, repeated swipes and accounts without a profile caused a server error. They now get a 404 or 409 response with a clear message.
+- The API saved malformed requests: a swipe without a user, a skill list sent as one string, which was saved letter by letter, and an empty message. A swipe without a direction, text with a NUL character, a skill name too long for the database index and NaN in a request body caused a server error. All of these now get a 422 response.
+- A user could swipe on themselves through the API and match with themselves.
+- Skill names are trimmed, and blank or repeated ones are dropped.
+- Unknown pages showed a JSON error instead of the custom 404 page.
+- The signup form showed the error for a short username under the password field and submitted anyway.
+- Some API errors were shown as "[object Object]" or as a JSON parsing error.
+- The app only started when run from the repository folder.
