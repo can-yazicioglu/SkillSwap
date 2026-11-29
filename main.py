@@ -1,17 +1,93 @@
+import json
+import math
 import os
+from pathlib import Path
+from typing import Annotated, Literal
+from uuid import UUID
+
 from dotenv import load_dotenv
 
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import AfterValidator, BaseModel, field_validator
+from pydantic_core import PydanticCustomError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.database import supabase, get_profile, save_profile, get_next_swipe, record_swipe, get_matches, get_messages, save_message
+from backend.database import AlreadySwipedError, NoProfileError, NotFoundError
 
 load_dotenv()
 
+# Paths are resolved from this file, so the app works from any working directory
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "frontend" / "static"
+TEMPLATES_DIR = BASE_DIR / "frontend" / "templates"
+
 app = FastAPI()
 security = HTTPBearer()
+
+
+def storable_text(text: str) -> str:
+    """Refuses NUL characters and unpaired surrogates, which PostgreSQL cannot store as text.
+
+    Either would otherwise end in a server error.
+    """
+    if "\x00" in text:
+        raise PydanticCustomError("nul_character", "Text cannot contain NUL characters")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise PydanticCustomError("invalid_unicode", "Text must be valid Unicode") from None
+    return text
+
+
+Text = Annotated[str, AfterValidator(storable_text)]
+
+# Skill names are short labels. A much longer one would also break the unique
+# index on skills.name, since PostgreSQL cannot index an entry over 2,704 bytes.
+MAX_SKILL_LENGTH = 100
+
+
+class ProfileUpdate(BaseModel):
+    bio: Text | None = ""
+    teach_skills: list[Text] = []
+    learn_skills: list[Text] = []
+
+    @field_validator("teach_skills", "learn_skills")
+    @classmethod
+    def clean_skills(cls, skills: list[str]) -> list[str]:
+        """Trims each skill name and drops blank and repeated ones, keeping their order."""
+        cleaned = []
+        for skill in skills:
+            name = skill.strip()
+            if len(name) > MAX_SKILL_LENGTH:
+                raise PydanticCustomError(
+                    "skill_too_long", f"A skill name can have at most {MAX_SKILL_LENGTH} characters")
+            if name and name not in cleaned:
+                cleaned.append(name)
+        return cleaned
+
+
+class SwipeRequest(BaseModel):
+    swiped_id: UUID
+    direction: Literal["like", "pass"]
+
+
+class MessageRequest(BaseModel):
+    receiver_username: Text
+    content: Text
+
+    @field_validator("content")
+    @classmethod
+    def content_not_blank(cls, content: str) -> str:
+        if not content.strip():
+            raise PydanticCustomError("blank_message", "A message needs some text")
+        return content
 
 
 async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
@@ -33,18 +109,24 @@ async def get_config():
 
 @app.get("/api/profile")
 async def api_get_profile(user = Depends(get_current_user)):
-    profile = get_profile(user.user.id)
+    try:
+        profile = get_profile(user.user.id)
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail="Profile not found") from None
     return { **profile, "email": user.user.email }
 
 
 @app.post("/api/profile")
-async def api_save_profile(data: dict, user = Depends(get_current_user)):
-    save_profile(
-        user_id=user.user.id,
-        bio=data.get("bio", ""),
-        teach_skills=data.get("teach_skills", []),
-        learn_skills=data.get("learn_skills", [])
-    )
+async def api_save_profile(data: ProfileUpdate, user = Depends(get_current_user)):
+    try:
+        save_profile(
+            user_id=user.user.id,
+            bio=data.bio,
+            teach_skills=data.teach_skills,
+            learn_skills=data.learn_skills
+        )
+    except NoProfileError:
+        raise HTTPException(status_code=404, detail="Profile not found") from None
     return { "success": True }
 
 
@@ -54,12 +136,22 @@ async def api_get_next_swipe(user = Depends(get_current_user)):
 
 
 @app.post("/api/swipe")
-async def api_record_swipe(data: dict, user = Depends(get_current_user)):
-    record_swipe(
-        swiper_id=user.user.id,
-        swiped_id=data.get("swiped_id"),
-        direction=data.get("direction"),
-    )
+async def api_record_swipe(data: SwipeRequest, user = Depends(get_current_user)):
+    swiped_id = str(data.swiped_id)
+    if swiped_id == user.user.id:
+        raise HTTPException(status_code=400, detail="You cannot swipe on yourself")
+    try:
+        record_swipe(
+            swiper_id=user.user.id,
+            swiped_id=swiped_id,
+            direction=data.direction,
+        )
+    except NoProfileError:
+        raise HTTPException(status_code=404, detail="Profile not found") from None
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail="User not found") from None
+    except AlreadySwipedError:
+        raise HTTPException(status_code=409, detail="You have already swiped on this user") from None
     return { "success": True }
 
 
@@ -69,56 +161,104 @@ async def api_get_matches(user = Depends(get_current_user)):
 
 
 @app.get("/api/chat")
-async def api_get_messages(username: str, user = Depends(get_current_user)):
-    messages = get_messages(user.user.id, username)
+async def api_get_messages(username: Text, user = Depends(get_current_user)):
+    try:
+        messages = get_messages(user.user.id, username)
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail="User not found") from None
     if messages is None:
         raise HTTPException(status_code=403, detail="You can only read conversations with users you have matched with")
     return messages
 
 
 @app.post("/api/chat")
-async def api_save_messages(data: dict, user = Depends(get_current_user)):
-    sent = save_message(
-        sender_id=user.user.id,
-        receiver_username=data.get("receiver_username", ""),
-        content=data.get("content", "")
-    )
+async def api_save_messages(data: MessageRequest, user = Depends(get_current_user)):
+    try:
+        sent = save_message(
+            sender_id=user.user.id,
+            receiver_username=data.receiver_username,
+            content=data.content
+        )
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail="User not found") from None
     if not sent:
         raise HTTPException(status_code=403, detail="You can only message users you have matched with")
     return { "success": True }
 
 
-app.mount("/static", StaticFiles(directory="frontend/static"), name="static")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.exception_handler(StarletteHTTPException)
+async def show_404_page(request: Request, exc: StarletteHTTPException):
+    """Serves the 404 page for unknown pages. API and static file errors stay JSON."""
+    path = request.url.path
+    if exc.status_code == 404 and path != "/api" and not path.startswith(("/api/", "/static/")):
+        return FileResponse(TEMPLATES_DIR / "404.html", status_code=404)
+    return await http_exception_handler(request, exc)
+
+
+def name_non_finite_numbers(value):
+    """Replaces NaN and infinite numbers, which JSON cannot hold, with their names."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, dict):
+        return {key: name_non_finite_numbers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [name_non_finite_numbers(item) for item in value]
+    return value
+
+
+class EscapedJSONResponse(JSONResponse):
+    """JSON that can echo any value a client sent.
+
+    Every non-ASCII character is escaped, and NaN and infinite numbers are sent as their names.
+    """
+
+    def render(self, content) -> bytes:
+        return json.dumps(name_non_finite_numbers(content), ensure_ascii=True, allow_nan=False,
+                          separators=(",", ":")).encode("ascii")
+
+
+@app.exception_handler(RequestValidationError)
+async def explain_invalid_request(request: Request, exc: RequestValidationError):
+    """Answers like FastAPI's own handler, in a form that can echo any invalid input.
+
+    Text with an unpaired surrogate cannot be encoded as UTF-8, and NaN or
+    Infinity is not valid JSON, so the default response would fail with a
+    server error.
+    """
+    return EscapedJSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
 
 
 @app.get("/")
 def index():
-    return FileResponse("frontend/templates/index.html")
+    return FileResponse(TEMPLATES_DIR / "index.html")
 
 @app.get("/chat")
 def chat():
-    return FileResponse("frontend/templates/chat.html")
+    return FileResponse(TEMPLATES_DIR / "chat.html")
 
 @app.get("/login")
 def login():
-    return FileResponse("frontend/templates/login.html")
+    return FileResponse(TEMPLATES_DIR / "login.html")
 
 @app.get("/matches")
 def matches():
-    return FileResponse("frontend/templates/matches.html")
+    return FileResponse(TEMPLATES_DIR / "matches.html")
 
 @app.get("/profile-setup")
 def profile_setup():
-    return FileResponse("frontend/templates/profile-setup.html")
+    return FileResponse(TEMPLATES_DIR / "profile-setup.html")
 
 @app.get("/profile")
 def profile():
-    return FileResponse("frontend/templates/profile.html")
+    return FileResponse(TEMPLATES_DIR / "profile.html")
 
 @app.get("/signup")
 def signup():
-    return FileResponse("frontend/templates/signup.html")
+    return FileResponse(TEMPLATES_DIR / "signup.html")
 
 @app.get("/swipe")
 def swipe():
-    return FileResponse("frontend/templates/swipe.html")
+    return FileResponse(TEMPLATES_DIR / "swipe.html")
