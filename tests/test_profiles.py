@@ -49,6 +49,14 @@ def test_a_skill_is_stored_once_and_shared(api, fake, alice, bob):
     assert api.get("/api/profile", headers=bob.headers).json()["learn_skills"] == ["Python"]
 
 
+def test_a_link_without_a_skill_is_left_out(api, fake, alice):
+    # The schema allows one, though the API never saves it
+    save(api, alice, teach_skills=["Python"], learn_skills=["Go"])
+    fake.insert("user_skills", {"user_id": alice.id, "skill_id": None, "type": "teach"})
+    profile = api.get("/api/profile", headers=alice.headers).json()
+    assert (profile["teach_skills"], profile["learn_skills"]) == (["Python"], ["Go"])
+
+
 def test_skill_names_are_trimmed_and_blank_or_repeated_ones_dropped(api, fake, alice):
     save(api, alice, teach_skills=[" Python ", "Python", "", "  "], learn_skills=["Go", "Go "])
     profile = api.get("/api/profile", headers=alice.headers).json()

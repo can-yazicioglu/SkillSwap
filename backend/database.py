@@ -38,9 +38,11 @@ def find_profile(column: str, value: str):
 def get_profile(user_id: str):
     profile = find_profile("id", user_id)
     skills = supabase.table("user_skills").select("*, skills(name)").eq("user_id", user_id).execute()
+    # A link without a skill, which the schema allows, has no name to show
+    linked = [s for s in skills.data if s["skills"] is not None]
 
-    teach_skills = [s["skills"]["name"] for s in skills.data if s["type"] == "teach"]
-    learn_skills = [s["skills"]["name"] for s in skills.data if s["type"] == "learn"]
+    teach_skills = [s["skills"]["name"] for s in linked if s["type"] == "teach"]
+    learn_skills = [s["skills"]["name"] for s in linked if s["type"] == "learn"]
 
     return {
         "username": profile["username"],
