@@ -7,6 +7,8 @@
 - Automated tests. API tests run the app against an in-memory stand-in for Supabase and cover the swipe queue, matching, chat and profiles. Browser tests drive the pages in Chromium, and schema tests run `schema.sql` on PostgreSQL (version 16 in CI).
 - A GitHub Actions workflow that runs every test on Python 3.11 to 3.14.
 - `requirements-dev.txt` for the test tools. `requirements.txt` now pins the direct dependencies to exact versions, which need Python 3.11 or newer.
+- The swipe queue ranks people by how well their skills fit yours, instead of showing whoever comes first. Two-way swaps come first: people who teach a skill you want to learn and want to learn a skill you teach. Then come people with more fitting skills, counting both what they can teach you and what they want to learn from you, and for equal counts whoever can teach you more. Everyone else follows in the order used before. Skills match when their names are exactly the same, and blank names that older versions saved never match.
+- The swipe card says what the person can teach you and what they want to learn from you, and highlights those skills. `GET /api/swipe` returns them in two new fields, `can_teach_you` and `wants_to_learn_from_you`.
 
 ### Changed
 
@@ -14,6 +16,7 @@
 
 ### Fixed
 
+- A link from a user to no skill, which the schema allows, made that user's profile and swipe card fail with a server error. Such links are now left out.
 - After a match, Keep Swiping sent an empty swipe and showed an error, and Send a Message opened the chat page without the matched user, so it could not load.
 - The match popup opened before the like was saved, so a like that failed could still announce a match.
 - A double click on Like or Pass sent the swipe twice, and the second one showed an error. A click before the first profile appeared sent a swipe without a user.

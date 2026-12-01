@@ -23,6 +23,8 @@ Someone who plays guitar but wants to learn Python, and someone who codes but wa
 **Swiping and matching**
 
 - One profile card at a time, with like and pass buttons and directional swipe animations
+- The queue ranks people by how well their skills fit yours. Two-way swaps come first: people who teach a skill you want to learn and want to learn a skill you teach. Then come people with more fitting skills, counting both what they can teach you and what they want to learn from you, and for equal counts whoever can teach you more. Everyone else follows. Skills match when their names are exactly the same
+- Each card says what the person can teach you and what they want to learn from you, and highlights those skills
 - The queue automatically excludes you and anyone you have already swiped on, so no profile is shown twice
 - Mutual match detection, so liking someone who has already liked you triggers a match overlay
 - An empty state for when there is nobody left to swipe on
@@ -121,9 +123,9 @@ python -m playwright install chromium
 python -m pytest
 ```
 
-- `tests/test_matching.py`, `tests/test_messages.py` and `tests/test_profiles.py` cover the swipe queue, mutual matches, chat access and profiles through the API
+- `tests/test_matching.py`, `tests/test_messages.py` and `tests/test_profiles.py` cover the swipe queue and its skill ranking, mutual matches, chat access and profiles through the API
 - `tests/test_api.py` covers authentication, the pages, the 404 page and what `/config` shares
-- `tests/test_browser.py` drives the pages in Chromium: the swipe buttons, the match popup, chat, the signup form, error messages and safe display of user content
+- `tests/test_browser.py` drives the pages in Chromium: the swipe buttons, the skill fit on the swipe card, the match popup, chat, the signup form, error messages and safe display of user content
 - `tests/test_schema.py` loads `schema.sql` into PostgreSQL and checks the signup and match triggers, constraints, cascading deletes, row level security and that a database superuser can run the script twice
 
 The schema test needs `psql` and a PostgreSQL server where it may create a throwaway database. It is skipped unless `SKILLSWAP_TEST_POSTGRES=1` is set, with the standard `PG*` variables pointing at the server:
@@ -137,7 +139,7 @@ GitHub Actions runs every test, including the schema test, on Python 3.11 to 3.1
 ## Roadmap
 
 - [ ] Real time chat updates instead of loading the conversation on page load
-- [ ] Skill based ranking of the swipe queue rather than returning the first available profile
+- [x] Skill based ranking of the swipe queue rather than returning the first available profile
 - [x] An environment aware API base URL so the app can be deployed
 - [x] Automated tests for the matching logic
 
