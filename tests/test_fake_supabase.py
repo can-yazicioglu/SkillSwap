@@ -35,6 +35,29 @@ def test_filters_order_and_limit(db, fake, alice, bob, carol):
     assert db.table("profiles").select("id").eq("username", "a,b(c)").execute().data == [{"id": odd.id}]
 
 
+def test_a_null_is_never_in_or_not_in_a_list(db, fake, alice, bob):
+    python = fake.insert("skills", {"name": "Python"})
+    for user_id in (alice.id, bob.id, None):
+        fake.insert("user_skills", {"user_id": user_id, "skill_id": python["id"], "type": "teach"})
+    links = db.table("user_skills").select("user_id").eq("type", "teach").in_("skill_id", [python["id"], 0])
+    assert len(links.execute().data) == 3
+    # As in SQL, the link without a user is neither in a list of users nor "not in" it
+    assert links.not_.in_("user_id", [bob.id]).execute().data == [{"user_id": alice.id}]
+    rows = db.table("user_skills").select("user_id").in_("user_id", [alice.id, bob.id]).execute().data
+    assert sorted(row["user_id"] for row in rows) == sorted([alice.id, bob.id])
+
+
+def test_max_rows_caps_every_read(db, fake, alice, bob, carol):
+    fake.max_rows = 2
+    profiles = db.table("profiles").select("username").order("username")
+    assert profiles.execute().data == [{"username": "alice"}, {"username": "bob"}]
+    assert len(db.table("profiles").select("id").limit(3).execute().data) == 2
+    assert db.table("profiles").select("username").order("username").limit(1).execute().data == [
+        {"username": "alice"}]
+    assert db.table("profiles").select("username").order("username").gt("username", "alice").execute().data == [
+        {"username": "bob"}, {"username": "carol"}]
+
+
 def test_in_lists_with_quotes_commas_and_backslashes(db, fake):
     names = ['say "hi"', 'x"y,z', "a,b", "back\\slash", "(paren)"]
     for number, name in enumerate(names):

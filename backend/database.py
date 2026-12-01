@@ -85,21 +85,99 @@ def save_profile(user_id: str, bio: str, teach_skills: list, learn_skills: list)
         }).execute()
 
 
+# Supabase answers a request with at most its max rows setting, 1,000 by default.
+# The ranking reads links in pages of this size and stops at a shorter page, so
+# that setting must not be lower than this.
+PAGE_SIZE = 1000
+
+
+def people_linked_to(skill_ids: list, kind: str, excluded_ids: list) -> dict:
+    """Maps each person who teaches or learns (kind) any of these skills to the ones they do.
+
+    People in excluded_ids are left out, and so are links without a user, since
+    a null is never "not in" a list.
+    """
+    people = {}
+    if not skill_ids:
+        return people
+    last_id = 0
+    while True:
+        # Pages go by link id, so links saved in the meantime cannot shift them
+        rows = supabase.table("user_skills").select("id,user_id,skill_id").eq("type", kind)\
+            .in_("skill_id", skill_ids).not_.in_("user_id", excluded_ids).gt("id", last_id)\
+            .order("id").limit(PAGE_SIZE).execute().data
+        for row in rows:
+            # A set, since older versions of the API could link a skill to a user twice
+            people.setdefault(row["user_id"], set()).add(row["skill_id"])
+        if len(rows) < PAGE_SIZE:
+            return people
+        last_id = rows[-1]["id"]
+
+
+def best_skill_fit(skill_rows: list, excluded_ids: list):
+    """Returns the id of the person whose skills fit best with these skill rows, or None.
+
+    skill_rows are the user_skills rows that link one user to a skill. A two-way
+    swap, someone who teaches a skill the user wants to learn and wants to learn
+    a skill the user teaches, comes first. Then more fitting skills rank higher,
+    counting both directions. For an equal count, whoever can teach the user more
+    comes first, then the smaller id. People in excluded_ids and people with no
+    fitting skill are left out.
+    """
+    wanted = sorted({row["skill_id"] for row in skill_rows if row["type"] == "learn"})
+    offered = sorted({row["skill_id"] for row in skill_rows if row["type"] == "teach"})
+    can_teach = people_linked_to(wanted, "teach", excluded_ids)
+    wants_to_learn = people_linked_to(offered, "learn", excluded_ids)
+
+    def fit(person: str):
+        teach_count = len(can_teach.get(person, ()))
+        learn_count = len(wants_to_learn.get(person, ()))
+        return (teach_count > 0 and learn_count > 0, teach_count + learn_count, teach_count)
+
+    # max() keeps the first of equal fits, which is the smallest id
+    return max(sorted(can_teach.keys() | wants_to_learn.keys()), key=fit, default=None)
+
+
+def skills_in_common(theirs: list, mine: set) -> list:
+    """Returns the skill names in theirs that are also in mine, once each, in their order."""
+    return list(dict.fromkeys(name for name in theirs if name in mine))
+
+
 def get_next_swipe(user_id: str):
     swiped = supabase.table("swipes").select("swiped_id").eq("swiper_id", user_id).execute()
     # Earlier versions of the API saved a swipe without a user when the id was
-    # missing. A null in this list would make the query below fail.
+    # missing. A null in this list would make the queries below fail.
     swiped_ids = [s["swiped_id"] for s in swiped.data if s["swiped_id"] is not None]
     swiped_ids.append(user_id)
 
-    new_id_data = supabase.table("profiles").select("id").not_.in_("id", swiped_ids).limit(1).execute()
-    if new_id_data.data:
+    my_links = supabase.table("user_skills").select("skill_id,type,skills(name)").eq("user_id", user_id)\
+        .execute().data
+    # A link without a skill, which the schema allows, or to a blank name, which
+    # older versions saved, never fits
+    my_skills = [row for row in my_links if row["skills"] is not None and row["skills"]["name"].strip()]
+    # People whose skills fit come first. After them, everyone else in the
+    # order the database returns them.
+    new_id = best_skill_fit(my_skills, swiped_ids)
+    if new_id is None:
+        new_id_data = supabase.table("profiles").select("id").not_.in_("id", swiped_ids).limit(1).execute()
+        if not new_id_data.data:
+            return None
         new_id = new_id_data.data[0]["id"]
-        match_data = supabase.table("swipes").select("*").eq("swiper_id", new_id).eq("swiped_id", user_id)\
-            .eq("direction", "like").execute()
-        is_match = len(match_data.data) > 0
-        return {"id": new_id, "is_match": is_match, **get_profile(new_id)}
-    return None
+
+    match_data = supabase.table("swipes").select("*").eq("swiper_id", new_id).eq("swiped_id", user_id)\
+        .eq("direction", "like").execute()
+    is_match = len(match_data.data) > 0
+    card = get_profile(new_id)
+    my_names = {"teach": set(), "learn": set()}
+    for row in my_skills:
+        my_names[row["type"]].add(row["skills"]["name"])
+    return {
+        "id": new_id,
+        "is_match": is_match,
+        **card,
+        "can_teach_you": skills_in_common(card["teach_skills"], my_names["learn"]),
+        "wants_to_learn_from_you": skills_in_common(card["learn_skills"], my_names["teach"]),
+    }
 
 
 def record_swipe(swiper_id: str, swiped_id: str, direction: str):

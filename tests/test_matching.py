@@ -14,6 +14,21 @@ def swipe(api, user, other_id, direction):
     return api.post("/api/swipe", headers=user.headers, json={"swiped_id": other_id, "direction": direction})
 
 
+def set_skills(api, user, teach=(), learn=()):
+    response = api.post("/api/profile", headers=user.headers,
+                        json={"teach_skills": list(teach), "learn_skills": list(learn)})
+    assert response.status_code == 200
+
+
+def queue_order(api, user):
+    """Passes on every card in the queue and returns the usernames in the order they came."""
+    order = []
+    while (card := next_card(api, user)) is not None:
+        order.append(card["username"])
+        assert swipe(api, user, card["id"], "pass").status_code == 200
+    return order
+
+
 def test_queue_skips_yourself_and_everyone_already_swiped(api, alice, bob, carol):
     seen = []
     for _ in range(2):
@@ -25,10 +40,14 @@ def test_queue_skips_yourself_and_everyone_already_swiped(api, alice, bob, carol
     assert next_card(api, alice) is None
 
 
-def test_queue_ignores_swipes_saved_without_a_user(api, fake, alice, bob):
+def test_queue_ignores_swipes_saved_without_a_user(api, fake, alice, bob, carol):
     # Earlier versions of the API saved one of these when a swipe had no user id
     fake.insert("swipes", {"swiper_id": alice.id, "swiped_id": None, "direction": "like"})
     assert next_card(api, alice)["id"] == bob.id
+    # Once alice has skills the ranking runs too, with the same list of people to leave out
+    set_skills(api, alice, learn=["Python"])
+    set_skills(api, carol, teach=["Python"])
+    assert next_card(api, alice)["id"] == carol.id
 
 
 def test_queue_is_empty_when_nobody_else_has_signed_up(api, alice):
@@ -46,7 +65,125 @@ def test_card_shows_the_profile_and_both_skill_lists(api, fake, alice, bob):
         "bio": "Guitar teacher",
         "teach_skills": ["Guitar"],
         "learn_skills": ["Python", "Go"],
+        "can_teach_you": [],
+        "wants_to_learn_from_you": [],
     }
+
+
+def test_queue_puts_people_whose_skills_fit_yours_first(api, fake, alice):
+    set_skills(api, alice, teach=["Guitar", "Cooking", "Drawing"], learn=["Python", "Spanish", "Chess"])
+    # Signed up in this order, which is the order the queue used before skills counted
+    people = {name: fake.add_user(f"{name}@example.com", name)
+              for name in ["dave", "erin", "frank", "grace", "heidi", "ivan", "judy"]}
+    # Equal fits go by id, so the one who only wants to learn gets the smaller id.
+    # Coming second shows that the one who can teach you ranks higher.
+    learner, teacher = sorted([people["erin"], people["frank"]], key=lambda user: user.id)
+    set_skills(api, learner, learn=["Guitar"])
+    set_skills(api, teacher, teach=["Python"])
+    set_skills(api, people["grace"], teach=["Python", "Spanish", "Chess"])
+    set_skills(api, people["heidi"], teach=["Python"], learn=["Cooking"])
+    set_skills(api, people["ivan"], teach=["Spanish"], learn=["Guitar", "Cooking"])
+    set_skills(api, people["judy"], learn=["Guitar", "Drawing"])
+    # Teaching what you teach or learning what you learn is no fit
+    set_skills(api, people["dave"], teach=["Guitar"], learn=["Python"])
+
+    # Two-way swaps first, even with fewer fitting skills (heidi before grace).
+    # Then more fitting skills (judy before the teacher), then whoever can teach
+    # you more, then everyone else.
+    assert queue_order(api, alice) == [
+        "ivan", "heidi", "grace", "judy", teacher.username, learner.username, "dave"]
+
+
+def test_for_equal_counts_whoever_can_teach_you_more_comes_first(api, fake, alice):
+    set_skills(api, alice, teach=["Guitar", "Cooking"], learn=["Python", "Spanish"])
+    first, second = sorted([fake.add_user(f"{name}@example.com", name) for name in ("pat", "quinn")],
+                           key=lambda user: user.id)
+    # Both are two-way swaps with three fitting skills, and the smaller id teaches less
+    set_skills(api, first, teach=["Python"], learn=["Guitar", "Cooking"])
+    set_skills(api, second, teach=["Python", "Spanish"], learn=["Guitar"])
+    assert queue_order(api, alice) == [second.username, first.username]
+
+
+def test_equal_fits_come_in_id_order(api, fake, alice):
+    set_skills(api, alice, learn=["Python"])
+    # Saved with falling ids, so id order is the reverse of the order they were added
+    ids = [str(uuid.UUID(int=number)) for number in range(5, 0, -1)]
+    for number, user_id in enumerate(ids):
+        fake.insert("profiles", {"id": user_id, "username": f"user{number}"})
+        database.save_profile(user_id, "", teach_skills=["Python"], learn_skills=[])
+    assert queue_order(api, alice) == ["user4", "user3", "user2", "user1", "user0"]
+
+
+def test_ranking_reads_every_page_of_skill_links(api, fake, alice, monkeypatch):
+    # Supabase returns at most max rows per request, and the ranking reads pages
+    # of that size. Here a page holds two links.
+    fake.max_rows = 2
+    monkeypatch.setattr(database, "PAGE_SIZE", 2)
+    set_skills(api, alice, teach=["Guitar"], learn=["Python"])
+    for number in range(5):
+        set_skills(api, fake.add_user(f"user{number}@example.com", f"user{number}"), teach=["Python"])
+    # The only two-way swap signed up last, so its links come on the last page
+    zed = fake.add_user("zed@example.com", "zed")
+    set_skills(api, zed, teach=["Python"], learn=["Guitar"])
+    assert next_card(api, alice)["username"] == "zed"
+
+
+def test_card_says_which_skills_fit_yours(api, alice, bob):
+    set_skills(api, alice, teach=["Guitar", "Cooking"], learn=["Python", "Go"])
+    set_skills(api, bob, teach=["Go", "Rust", "Python"], learn=["Cooking", "Piano"])
+    card = next_card(api, alice)
+    assert (card["username"], card["can_teach_you"], card["wants_to_learn_from_you"]) == (
+        "bob", ["Go", "Python"], ["Cooking"])
+    assert (card["teach_skills"], card["learn_skills"]) == (["Go", "Rust", "Python"], ["Cooking", "Piano"])
+
+    # Skills match by their exact name, and only in the direction that helps
+    set_skills(api, alice, teach=["Rust"], learn=["python", "Piano"])
+    card = next_card(api, alice)
+    assert (card["can_teach_you"], card["wants_to_learn_from_you"]) == ([], [])
+
+
+def test_ranking_skips_people_already_swiped_and_falls_back_to_everyone_else(api, alice, bob, carol):
+    set_skills(api, alice, learn=["Python"])
+    set_skills(api, carol, teach=["Python"])
+    assert next_card(api, alice)["username"] == "carol"
+    assert swipe(api, alice, carol.id, "like").status_code == 200
+    card = next_card(api, alice)
+    assert (card["username"], card["can_teach_you"]) == ("bob", [])
+    assert swipe(api, alice, bob.id, "pass").status_code == 200
+    assert next_card(api, alice) is None
+
+
+def test_skill_links_saved_by_older_versions_do_not_break_the_queue(api, fake, alice, bob, carol):
+    set_skills(api, alice, learn=["Python", "Go"])
+    set_skills(api, bob, teach=["Python"])
+    set_skills(api, carol, teach=["Python", "Go"])
+    # Older versions of the API could link the same skill to a user more than once.
+    # A skill saved twice counts once, so carol with two skills ranks above bob.
+    [python] = fake.rows("skills", name="Python")
+    for _ in range(2):
+        fake.insert("user_skills", {"user_id": bob.id, "skill_id": python["id"], "type": "teach"})
+    # Links without a user or a skill, which the schema allows, are left out
+    fake.insert("user_skills", {"user_id": None, "skill_id": python["id"], "type": "teach"})
+    for user in (alice, bob):
+        fake.insert("user_skills", {"user_id": user.id, "skill_id": None, "type": "learn"})
+
+    card = next_card(api, alice)
+    assert (card["username"], card["can_teach_you"]) == ("carol", ["Python", "Go"])
+    assert swipe(api, alice, carol.id, "pass").status_code == 200
+    card = next_card(api, alice)
+    assert (card["username"], card["learn_skills"], card["can_teach_you"]) == ("bob", [], ["Python"])
+
+
+def test_blank_skill_names_from_older_versions_never_fit(api, fake, alice, bob, carol):
+    # Older versions of the API saved blank skill names
+    blank = fake.insert("skills", {"name": " "})
+    fake.insert("user_skills", {"user_id": alice.id, "skill_id": blank["id"], "type": "teach"})
+    fake.insert("user_skills", {"user_id": carol.id, "skill_id": blank["id"], "type": "learn"})
+    card = next_card(api, alice)
+    assert (card["username"], card["can_teach_you"], card["wants_to_learn_from_you"]) == ("bob", [], [])
+    assert swipe(api, alice, bob.id, "pass").status_code == 200
+    card = next_card(api, alice)
+    assert (card["username"], card["learn_skills"], card["wants_to_learn_from_you"]) == ("carol", [" "], [])
 
 
 def test_card_says_when_liking_back_makes_a_match(api, fake, alice, bob, carol):

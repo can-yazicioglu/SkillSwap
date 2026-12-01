@@ -7,7 +7,8 @@ response parsing as in production. Only the server side is replaced.
 It answers the auth "get user" request and the PostgREST requests that
 backend/database.py makes: filters (eq, neq, comparisons, in, is.null, not
 and the or/and logic trees), select lists with many-to-one embedding,
-order, limit, offset, single-row responses, inserts, updates and deletes.
+order, limit, offset, the max rows setting, single-row responses, inserts,
+updates and deletes.
 The tables, defaults, constraints and the match trigger mirror schema.sql,
 and the errors use the codes and HTTP statuses that PostgREST returns.
 tests/test_schema.py runs the real schema.sql on PostgreSQL. Filters, query
@@ -134,6 +135,9 @@ class FakeSupabase(httpx.BaseTransport):
 
     def __init__(self, api_key: str):
         self.api_key = api_key
+        # Like PostgREST's db-max-rows, which Supabase sets to 1,000: no read
+        # returns more rows than this. None means no limit, PostgREST's default.
+        self.max_rows: int | None = None
         self.tables: dict[str, list[dict]] = {name: [] for name in SCHEMA}
         self.users_by_token: dict[str, dict] = {}
         self._next_identity = {name: 1 for name in SCHEMA}
@@ -235,6 +239,8 @@ class FakeSupabase(httpx.BaseTransport):
                 rows = rows[offset:offset + int(options["limit"])]
             else:
                 rows = rows[offset:]
+            if self.max_rows is not None:
+                rows = rows[:self.max_rows]
             return self._respond(request, 200, self._project(table_name, rows, options.get("select", "*")))
 
         if request.method == "POST":
