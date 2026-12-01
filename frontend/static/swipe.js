@@ -11,6 +11,8 @@ const card = document.getElementById("swipe-card");
 const avatar = document.getElementById("profile-avatar");
 const nameEl = document.getElementById("profile-name");
 const bioEl = document.getElementById("profile-bio");
+// Missing only when the browser still has an older copy of swipe.html
+const fitEl = document.getElementById("profile-fit");
 const teachSkillsContainer = document.getElementById("teach-skills");
 const learnSkillsContainer = document.getElementById("learn-skills");
 const passBtn = document.getElementById("btn-pass");
@@ -19,19 +21,44 @@ const matchOverlay = document.getElementById("match-overlay");
 const matchChatLink = document.getElementById("match-chat-link");
 const keepSwipingBtn = document.getElementById("btn-keep-swiping");
 
-function createSkillTag(skill, type) {
+// shared marks a skill that fits one of yours
+function createSkillTag(skill, type, shared) {
   const span = document.createElement("span");
   span.textContent = skill;
   span.className = type === "teach"
     ? "skill-tag skill-tag-teach"
     : "skill-tag skill-tag-learn";
+  if (shared) span.classList.add("skill-tag-shared");
   return span;
+}
+
+// "Go", "Go and Python", "Go, Python and Rust"
+function listText(items) {
+  if (items.length < 2) return items.join("");
+  return `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
+}
+
+// Says what the person on the card can teach you and wants to learn from you,
+// for example "Can teach you Go and Python, and wants to learn Guitar from you"
+function describeFit(canTeachYou, wantsToLearnFromYou) {
+  const parts = [];
+  if (canTeachYou.length) parts.push(`can teach you ${listText(canTeachYou)}`);
+  if (wantsToLearnFromYou.length) parts.push(`wants to learn ${listText(wantsToLearnFromYou)} from you`);
+  const sentence = parts.join(", and ");
+  return sentence.charAt(0).toUpperCase() + sentence.slice(1);
+}
+
+function showFit(text) {
+  if (!fitEl) return;
+  fitEl.textContent = text;
+  fitEl.hidden = text === "";
 }
 
 async function loadProfile() {
   avatar.textContent = "";
   nameEl.textContent = "Loading...";
   bioEl.textContent = "";
+  showFit("");
   teachSkillsContainer.innerHTML = "";
   learnSkillsContainer.innerHTML = "";
 
@@ -49,12 +76,16 @@ async function loadProfile() {
   nameEl.textContent = profile.username;
   bioEl.textContent = profile.bio;
 
+  const canTeachYou = profile.can_teach_you ?? [];
+  const wantsToLearnFromYou = profile.wants_to_learn_from_you ?? [];
+  showFit(describeFit(canTeachYou, wantsToLearnFromYou));
+
   profile.teach_skills.forEach((skill) => {
-    teachSkillsContainer.appendChild(createSkillTag(skill, "teach"));
+    teachSkillsContainer.appendChild(createSkillTag(skill, "teach", canTeachYou.includes(skill)));
   });
 
   profile.learn_skills.forEach((skill) => {
-    learnSkillsContainer.appendChild(createSkillTag(skill, "learn"));
+    learnSkillsContainer.appendChild(createSkillTag(skill, "learn", wantsToLearnFromYou.includes(skill)));
   });
 }
 

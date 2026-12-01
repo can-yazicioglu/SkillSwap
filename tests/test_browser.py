@@ -10,7 +10,7 @@ import socket
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import pytest
 import uvicorn
@@ -18,6 +18,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect, sync_playwright
 
 import main
+from backend.database import save_profile
 
 STUB = (Path(__file__).resolve().parent / "supabase_stub.js").read_text()
 SUPABASE_JS = "https://esm.sh/@supabase/supabase-js@2"
@@ -110,6 +111,56 @@ def fail_swipe_requests(page, method):
     page.route("**/api/swipe", lambda route: route.fulfill(status=500, content_type="text/plain",
                                                            body="Internal Server Error")
                if route.request.method == method else route.fallback())
+
+
+def test_the_card_says_how_their_skills_fit_yours(fake, open_page, alice, bob, carol):
+    save_profile(alice.id, "", teach_skills=["Guitar"], learn_skills=["Python", "Go"])
+    save_profile(bob.id, "", teach_skills=["Piano"], learn_skills=["Guitar"])
+    save_profile(carol.id, "", teach_skills=["Go", "Rust", "Python"], learn_skills=["Guitar"])
+    dave = fake.add_user("dave@example.com", "dave")
+    save_profile(dave.id, "", teach_skills=["Guitar"], learn_skills=["Go"])
+    fit = "#profile-fit"
+    shared = ".skill-tag-shared"
+
+    page = open_page(alice, "/swipe")
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    expect(page.locator(fit)).to_have_text("Can teach you Go and Python, and wants to learn Guitar from you")
+    expect(page.locator(f"#teach-skills {shared}")).to_have_text(["Go", "Python"])
+    expect(page.locator(f"#learn-skills {shared}")).to_have_text(["Guitar"])
+    expect(page.locator("#teach-skills .skill-tag")).to_have_text(["Go", "Rust", "Python"])
+
+    page.click("#btn-pass")
+    expect(page.locator("#profile-name")).to_have_text("bob")
+    expect(page.locator(fit)).to_have_text("Wants to learn Guitar from you")
+    expect(page.locator(shared)).to_have_text(["Guitar"])
+
+    # Teaching what you teach and learning what you learn is no fit
+    page.click("#btn-pass")
+    expect(page.locator("#profile-name")).to_have_text("dave")
+    expect(page.locator(fit)).to_be_hidden()
+    expect(page.locator(fit)).to_have_text("")
+    expect(page.locator(shared)).to_have_count(0)
+    expect(page.locator("#teach-skills .skill-tag")).to_have_text(["Guitar"])
+    assert error_alerts(page) == []
+
+
+def test_the_card_works_with_an_older_copy_of_the_page(fake, open_page, alice, bob):
+    # A browser can keep swipe.html from before the skill fit line and still load the new script
+    old_page = (main.TEMPLATES_DIR / "swipe.html").read_text().replace(
+        '<p class="swipe-fit" id="profile-fit" hidden></p>', "")
+    assert "profile-fit" not in old_page
+    save_profile(alice.id, "", teach_skills=[], learn_skills=["Python"])
+    save_profile(bob.id, "", teach_skills=["Python"], learn_skills=[])
+
+    def serve_old_page(page):
+        page.route(lambda url: urlparse(url).path == "/swipe",
+                   lambda route: route.fulfill(content_type="text/html", body=old_page))
+
+    page = open_page(alice, "/swipe", before_load=serve_old_page)
+    expect(page.locator("#profile-name")).to_have_text("bob")
+    expect(page.locator("#teach-skills .skill-tag-shared")).to_have_text(["Python"])
+    expect(page.locator("#btn-like")).to_be_enabled()
+    assert error_alerts(page) == []
 
 
 def test_keep_swiping_closes_the_match_popup_without_another_swipe(fake, open_page, alice, bob):
@@ -244,6 +295,8 @@ def test_user_content_is_shown_as_text_and_never_run(fake, open_page, alice, car
     fake.update("profiles", {"bio": f"bio {payload}"}, id=mallory.id)
     skill = fake.insert("skills", {"name": f"skill {payload}"})
     fake.insert("user_skills", {"user_id": mallory.id, "skill_id": skill["id"], "type": "teach"})
+    # Carol wants to learn it, so her card for Mallory names it in the skill fit too
+    fake.insert("user_skills", {"user_id": carol.id, "skill_id": skill["id"], "type": "learn"})
     like(fake, alice, mallory)
     like(fake, mallory, alice)
     fake.insert("messages", {"sender_id": mallory.id, "receiver_id": alice.id, "content": f"hello {payload}"})
@@ -253,6 +306,7 @@ def test_user_content_is_shown_as_text_and_never_run(fake, open_page, alice, car
     pages = [
         (swipe_page, "#profile-name", name),
         (swipe_page, "#teach-skills .skill-tag", f"skill {payload}"),
+        (swipe_page, "#profile-fit", f"Can teach you skill {payload}"),
         (swipe_page, "#profile-bio", f"bio {payload}"),
         (open_page(alice, "/matches"), ".match-username", name),
         (open_page(alice, f"/chat?username={quote(name)}"), "#message-list .message-received div", f"hello {payload}"),
