@@ -87,6 +87,7 @@ function showError(fieldId, message) {
   }
   if (inputEl) {
     inputEl.classList.add("error");
+    inputEl.setAttribute("aria-invalid", "true");
   }
 }
 
@@ -99,6 +100,7 @@ function clearError(fieldId) {
   }
   if (inputEl) {
     inputEl.classList.remove("error");
+    inputEl.removeAttribute("aria-invalid");
   }
 }
 
@@ -107,8 +109,9 @@ function clearAllErrors() {
     el.textContent = "";
     el.classList.remove("show");
   });
-  document.querySelectorAll(".form-input.error").forEach((el) => {
+  document.querySelectorAll(".form-input.error, [aria-invalid]").forEach((el) => {
     el.classList.remove("error");
+    el.removeAttribute("aria-invalid");
   });
 }
 

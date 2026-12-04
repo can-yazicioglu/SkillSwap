@@ -319,8 +319,21 @@ def test_user_content_is_shown_as_text_and_never_run(fake, open_page, alice, car
         assert page.evaluate("window.injected") is None
 
 
+def open_form(open_page, path, before_load=None):
+    """Opens the signup or login page, signed out, once its script handles the form.
+
+    supabase.js fetches /config before it makes the client, and app.js and the
+    page script run only after that, which can be after the page has loaded. A
+    submit before then is the browser's own and reloads the page. Both scripts
+    run in the same task, so showError exists once the page script has run too.
+    """
+    page = open_page(None, path, before_load=before_load)
+    page.wait_for_function("typeof window.showError === 'function'")
+    return page
+
+
 def test_signup_refuses_a_short_username(open_page):
-    page = open_page(None, "/signup")
+    page = open_form(open_page, "/signup")
     page.fill("#username", "ab")
     page.fill("#email", "ab@example.com")
     page.fill("#password", "secret1")
@@ -330,6 +343,164 @@ def test_signup_refuses_a_short_username(open_page):
     expect(page.locator("#password-error")).to_have_text("")
     calls = page.evaluate("window.supabaseStubCalls.map(call => call.name)")
     assert "signUp" not in calls
+
+
+SIGNUP_BUTTON = "#signup-form button[type=submit]"
+CONFIRM_TEXT = ("Check your inbox at newcomer@example.com for a link to confirm your address, then log in. "
+                "If you already have an account with this address, log in instead.")
+
+
+def fill_signup(page, username, email="newcomer@example.com", password="secret1"):
+    page.fill("#username", username)
+    page.fill("#email", email)
+    page.fill("#password", password)
+    page.fill("#confirm-password", password)
+
+
+def signups(page):
+    return [call for call in page.evaluate("window.supabaseStubCalls") if call["name"] == "signUp"]
+
+
+def luminance(css_color):
+    """Relative luminance of a computed CSS colour, a see-through one taken over the white card"""
+    numbers = [float(number) for number in re.findall(r"[\d.]+", css_color)]
+    alpha = numbers[3] if len(numbers) > 3 else 1.0
+    channels = [(alpha * value + (1 - alpha) * 255) / 255 for value in numbers[:3]]
+    linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def contrast(locator):
+    """Contrast ratio of an element's text with its background, as WCAG defines it"""
+    colours = locator.evaluate("el => [getComputedStyle(el).color, getComputedStyle(el).backgroundColor]")
+    lighter, darker = sorted(map(luminance, colours), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def test_signup_asks_to_confirm_the_email_address(open_page):
+    page = open_form(open_page, "/signup")
+    page.evaluate("window.supabaseStubSignUp = {}")
+    fill_signup(page, "Newcomer")
+    page.click(SIGNUP_BUTTON)
+    notice = page.locator("#signup-confirm")
+    expect(notice).to_have_text(CONFIRM_TEXT)
+    expect(notice).to_be_visible()
+    expect(page.locator("#signup-form")).to_be_hidden()
+    # The notice takes the focus from the hidden form, so screen readers read it
+    expect(notice).to_be_focused()
+    expect(notice).to_have_role("status")
+    assert contrast(notice) >= 4.5
+    assert signups(page) == [{"name": "signUp", "email": "newcomer@example.com", "username": "newcomer"}]
+    # The page used to announce the account and move on after a second, to a
+    # page that needs a session and sent the user to the login page
+    page.wait_for_timeout(1500)
+    expect(page).to_have_url(re.compile(r"/signup$"))
+    assert page.evaluate("window.shownAlerts") == []
+
+
+def test_signup_works_with_an_older_copy_of_the_page(open_page):
+    # A browser can keep signup.html from before the notice and still load the new script
+    old_page = (main.TEMPLATES_DIR / "signup.html").read_text().replace(
+        '<p class="form-notice hidden" id="signup-confirm" role="status" tabindex="-1"></p>', "")
+    assert "signup-confirm" not in old_page
+
+    def serve_old_page(page):
+        page.route(lambda url: urlparse(url).path == "/signup",
+                   lambda route: route.fulfill(content_type="text/html", body=old_page))
+
+    page = open_form(open_page, "/signup", before_load=serve_old_page)
+    page.evaluate("window.supabaseStubSignUp = {}")
+    fill_signup(page, "newcomer")
+    page.click(SIGNUP_BUTTON)
+    notice = page.locator("#signup-confirm")
+    expect(notice).to_have_text(CONFIRM_TEXT)
+    expect(notice).to_be_visible()
+    expect(page.locator("#signup-form")).to_be_hidden()
+    expect(notice).to_be_focused()
+    expect(notice).to_have_role("status")
+    assert error_alerts(page) == []
+
+
+def test_signup_that_signs_the_user_in_goes_on_to_profile_setup(fake, open_page):
+    # Supabase signs the user in at once when the project does not ask for a
+    # confirmation, and its trigger has made the profile by then
+    newcomer = fake.add_user("newcomer@example.com", "newcomer")
+    page = open_form(open_page, "/signup")
+    page.evaluate(f"window.supabaseStubSignUp = {{ token: {newcomer.token!r} }}")
+    fill_signup(page, "newcomer")
+    page.click(SIGNUP_BUTTON)
+    expect(page).to_have_url(re.compile(r"/profile-setup$"))
+    expect(page.locator("#bio")).to_have_value("")
+
+
+def test_signup_says_when_the_username_is_taken(open_page):
+    # The profile trigger fails when someone already has the username, and
+    # Supabase only says that the database refused the new account
+    page = open_form(open_page, "/signup")
+    page.evaluate("window.supabaseStubSignUp = { error: 'Database error saving new user' }")
+    fill_signup(page, "newcomer")
+    page.click(SIGNUP_BUTTON)
+    message = "That username is taken or cannot be used. Please choose another one"
+    expect(page.locator("#username-error")).to_have_text(message)
+    expect(page.locator(SIGNUP_BUTTON)).to_be_enabled()
+    assert error_alerts(page) == []
+    # The focus goes to the field to change, and screen readers read the message with it
+    username = page.locator("#username")
+    expect(username).to_be_focused()
+    expect(username).to_have_attribute("aria-invalid", "true")
+    expect(username).to_have_accessible_description(message)
+
+    page.evaluate("window.supabaseStubSignUp = {}")
+    page.fill("#username", "newcomer2")
+    page.click(SIGNUP_BUTTON)
+    expect(page.locator("#signup-confirm")).to_be_visible()
+    expect(username).not_to_have_attribute("aria-invalid", "true")
+    expect(username).to_have_accessible_description("")
+    assert [call["username"] for call in signups(page)] == ["newcomer", "newcomer2"]
+
+
+def test_other_signup_errors_are_shown_and_the_form_can_be_sent_again(open_page):
+    page = open_form(open_page, "/signup")
+    # The delay lets the browser take the focus from the disabled button, as a real request does
+    page.evaluate("window.supabaseStubSignUp = { error: 'Email rate limit exceeded', delay: 200 }")
+    fill_signup(page, "newcomer")
+    page.click(SIGNUP_BUTTON)
+    expect(page.locator(".alert-error")).to_have_text("Email rate limit exceeded")
+    expect(page.locator("#username-error")).to_be_hidden()
+    expect(page.locator(SIGNUP_BUTTON)).to_be_enabled()
+    # The button lost the focus while it was disabled and gets it back
+    expect(page.locator(SIGNUP_BUTTON)).to_be_focused()
+
+    page.evaluate("window.supabaseStubSignUp = {}")
+    page.click(SIGNUP_BUTTON)
+    expect(page.locator("#signup-confirm")).to_be_visible()
+    assert len(signups(page)) == 2
+
+
+def test_a_double_click_signs_up_once(open_page):
+    page = open_form(open_page, "/signup")
+    page.evaluate("window.supabaseStubSignUp = { delay: 500 }")
+    fill_signup(page, "newcomer")
+    page.dblclick(SIGNUP_BUTTON)
+    expect(page.locator(SIGNUP_BUTTON)).to_be_disabled()
+    expect(page.locator("#signup-confirm")).to_be_visible()
+    assert len(signups(page)) == 1
+
+
+def test_login_errors_are_read_with_their_fields(open_page):
+    page = open_form(open_page, "/login")
+    email, password = page.locator("#email"), page.locator("#password")
+    page.click("#login-form button[type=submit]")
+    expect(email).to_have_accessible_description("Please enter your email")
+    expect(email).to_have_attribute("aria-invalid", "true")
+    expect(password).to_have_accessible_description("Please enter your password")
+
+    page.fill("#email", "someone@example.com")
+    page.click("#login-form button[type=submit]")
+    expect(email).to_have_accessible_description("")
+    expect(email).not_to_have_attribute("aria-invalid", "true")
+    expect(password).to_have_attribute("aria-invalid", "true")
+    assert "signInWithPassword" not in [call["name"] for call in page.evaluate("window.supabaseStubCalls")]
 
 
 @pytest.mark.parametrize("status, content_type, body, message", [

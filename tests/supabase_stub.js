@@ -2,6 +2,12 @@
 // place of the CDN copy. A page counts as signed in when localStorage holds a
 // test access token that the in-memory Supabase behind the server accepts.
 // Every call except getSession is recorded in window.supabaseStubCalls.
+//
+// signUp answers with an error unless a test sets window.supabaseStubSignUp:
+// { error } answers with that error message, { token } signs the new user in
+// with that access token, and {} asks the user to confirm their email address
+// first, as a new Supabase project does. { delay } waits that many
+// milliseconds before answering.
 const TOKEN_KEY = "skillswap-test-token";
 
 function record(name, details = {}) {
@@ -26,9 +32,22 @@ export function createClient(url, key) {
         record("signInWithPassword", { email });
         return { data: {}, error: { message: "Signing in is not available in the browser tests" } };
       },
-      async signUp({ email }) {
-        record("signUp", { email });
-        return { data: {}, error: { message: "Signing up is not available in the browser tests" } };
+      async signUp({ email, options }) {
+        record("signUp", { email, username: options?.data?.username });
+        const answer = window.supabaseStubSignUp;
+        if (!answer) {
+          return { data: {}, error: { message: "Signing up is not available in the browser tests" } };
+        }
+        if (answer.delay) await new Promise((resolve) => setTimeout(resolve, answer.delay));
+        if (answer.error) {
+          return { data: { user: null, session: null }, error: { message: answer.error } };
+        }
+        const user = { email, user_metadata: options?.data ?? {} };
+        if (answer.token) {
+          localStorage.setItem(TOKEN_KEY, answer.token);
+          return { data: { user, session: { access_token: answer.token } }, error: null };
+        }
+        return { data: { user, session: null }, error: null };
       },
     },
   };

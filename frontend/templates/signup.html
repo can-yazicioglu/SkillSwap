@@ -21,30 +21,32 @@
       <form id="signup-form" class="flex-column gap-md">
         <div class="form-group">
           <label for="username">Username</label>
-          <input type="text" id="username" class="form-input" placeholder="Choose a username">
+          <input type="text" id="username" class="form-input" placeholder="Choose a username" aria-describedby="username-error">
           <span class="form-error" id="username-error"></span>
         </div>
 
         <div class="form-group">
           <label for="email">Email</label>
-          <input type="email" id="email" class="form-input" placeholder="Enter your email">
+          <input type="email" id="email" class="form-input" placeholder="Enter your email" aria-describedby="email-error">
           <span class="form-error" id="email-error"></span>
         </div>
 
         <div class="form-group">
           <label for="password">Password</label>
-          <input type="password" id="password" class="form-input" placeholder="At least 6 characters">
+          <input type="password" id="password" class="form-input" placeholder="At least 6 characters" aria-describedby="password-error">
           <span class="form-error" id="password-error"></span>
         </div>
 
         <div class="form-group">
           <label for="confirm-password">Confirm Password</label>
-          <input type="password" id="confirm-password" class="form-input" placeholder="Confirm your password">
+          <input type="password" id="confirm-password" class="form-input" placeholder="Confirm your password" aria-describedby="confirm-password-error">
           <span class="form-error" id="confirm-password-error"></span>
         </div>
 
         <button type="submit" class="btn btn-primary btn-full">Create Account</button>
       </form>
+
+      <p class="form-notice hidden" id="signup-confirm" role="status" tabindex="-1"></p>
 
       <p class="text-center text-muted" style="font-size: 0.9rem;">
         Already have an account? <a href="/login" style="color: var(--primary-purple); font-weight: 600;">Login</a>
