@@ -17,6 +17,7 @@ Someone who plays guitar but wants to learn Python, and someone who codes but wa
 **Accounts and profiles**
 
 - Email and password sign up and login through Supabase Auth, with client side validation on both forms
+- Sign up says when a username is already taken instead of showing a database error, and tells new users when Supabase wants them to confirm their email address before the first login
 - Profile setup where a user writes a bio and builds two separate skill lists, one for what they can teach and one for what they want to learn, managed as add and remove tags
 - Skills are stored in a normalised `skills` table and linked through a `user_skills` join table, so a skill is reused across users rather than duplicated
 
@@ -84,6 +85,8 @@ requirements-dev.txt    test dependencies
 
 Create a project at [supabase.com](https://supabase.com), open the SQL editor and run the contents of `schema.sql`.
 
+New Supabase projects ask users to confirm their email address before the first login. The link in that email leads to the Site URL in the project's authentication settings, so set it to the address where the app runs, or turn the confirmation off there.
+
 **2. Configure environment variables**
 
 Copy `.env.example` to `.env` and fill in the values from your Supabase project settings.
@@ -125,7 +128,7 @@ python -m pytest
 
 - `tests/test_matching.py`, `tests/test_messages.py` and `tests/test_profiles.py` cover the swipe queue and its skill ranking, mutual matches, chat access and profiles through the API
 - `tests/test_api.py` covers authentication, the pages, the 404 page and what `/config` shares
-- `tests/test_browser.py` drives the pages in Chromium: the swipe buttons, the skill fit on the swipe card, the match popup, chat, the signup form, error messages and safe display of user content
+- `tests/test_browser.py` drives the pages in Chromium: the swipe buttons, the skill fit on the swipe card, the match popup, chat, the signup and login forms, error messages and safe display of user content
 - `tests/test_schema.py` loads `schema.sql` into PostgreSQL and checks the signup and match triggers, constraints, cascading deletes, row level security and that a database superuser can run the script twice
 
 The schema test needs `psql` and a PostgreSQL server where it may create a throwaway database. It is skipped unless `SKILLSWAP_TEST_POSTGRES=1` is set, with the standard `PG*` variables pointing at the server:

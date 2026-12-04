@@ -13,9 +13,13 @@
 ### Changed
 
 - Skill names can have at most 100 characters, and the profile page stops at that length.
+- Screen readers read form errors with their fields on the signup and login pages, and fields with an error are marked as invalid. After a failed signup the focus goes to the username field when the name is taken and otherwise back to the button. The notice about confirming the email address takes the focus, so screen readers read it.
 
 ### Fixed
 
+- Signing up with a username that someone already had failed with "Database error saving new user". The signup form now says that the name is taken and asks for another one.
+- When Supabase asks new users to confirm their email address, as new projects do, the signup page said "Account created!" and went on to profile setup, which sent the user to the login page without saying why. The page now asks them to confirm their address and then log in.
+- A double click on Create Account sent the signup twice.
 - A link from a user to no skill, which the schema allows, made that user's profile and swipe card fail with a server error. Such links are now left out.
 - After a match, Keep Swiping sent an empty swipe and showed an error, and Send a Message opened the chat page without the matched user, so it could not load.
 - The match popup opened before the like was saved, so a like that failed could still announce a match.
