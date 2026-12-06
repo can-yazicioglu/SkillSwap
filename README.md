@@ -34,11 +34,14 @@ Someone who plays guitar but wants to learn Python, and someone who codes but wa
 
 - A matches page listing everyone you have matched with, with live client side search and a running match count
 - One to one chat per match, with messages ordered chronologically and rendered as sent and received bubbles with timestamps
+- An open chat checks for new messages every three seconds, so replies appear without reloading the page. It stops checking while the tab is hidden and checks at once when the tab is shown again or the connection returns. When the server cannot be reached or gives no answer within 15 seconds, the chat says so under the messages and waits longer between tries, up to a minute
+- Screen readers read new messages as they arrive, and an empty or unavailable conversation says so
 
 **Under the hood**
 
-- A FastAPI REST API where every `/api` route is guarded by a dependency that validates the caller's Supabase JWT via `HTTPBearer`
+- A FastAPI REST API where every `/api` route is guarded by a dependency that validates the caller's Supabase JWT via `HTTPBearer`, and answers 503 rather than 401 when Supabase Auth is down, busy or out of reach
 - Request bodies are validated with Pydantic models, and malformed input, unknown users, missing profiles and repeated swipes get a clear 4xx error instead of a server error
+- `GET /api/chat` reads a conversation in pages, so it returns all of it even past the 1,000 rows that Supabase returns for one request by default, and with an `after` message id it returns only the messages with a greater id. `POST /api/chat` returns the saved message
 - Supabase (PostgreSQL) backing auth, profiles, skills, swipes, matches and messages
 - A frontend written in plain JavaScript ES modules with no framework, plus a shared `app.js` that provides the authenticated fetch wrapper, toast alerts, inline form errors, initials based avatars and a responsive hamburger navbar
 - Static pages served directly by FastAPI, including a custom 404 page
@@ -126,9 +129,9 @@ python -m playwright install chromium
 python -m pytest
 ```
 
-- `tests/test_matching.py`, `tests/test_messages.py` and `tests/test_profiles.py` cover the swipe queue and its skill ranking, mutual matches, chat access and profiles through the API
-- `tests/test_api.py` covers authentication, the pages, the 404 page and what `/config` shares
-- `tests/test_browser.py` drives the pages in Chromium: the swipe buttons, the skill fit on the swipe card, the match popup, chat, the signup and login forms, error messages and safe display of user content
+- `tests/test_matching.py`, `tests/test_messages.py` and `tests/test_profiles.py` cover the swipe queue and its skill ranking, mutual matches, chat access, long conversations, new messages and profiles through the API
+- `tests/test_api.py` covers authentication, also while Supabase Auth is down, the pages, the 404 page and what `/config` shares
+- `tests/test_browser.py` drives the pages in Chromium: the swipe buttons, the skill fit on the swipe card, the match popup, chat with new messages arriving, retries and hidden tabs, the signup and login forms, error messages and safe display of user content
 - `tests/test_schema.py` loads `schema.sql` into PostgreSQL and checks the signup and match triggers, constraints, cascading deletes, row level security and that a database superuser can run the script twice
 
 The schema test needs `psql` and a PostgreSQL server where it may create a throwaway database. It is skipped unless `SKILLSWAP_TEST_POSTGRES=1` is set, with the standard `PG*` variables pointing at the server:
@@ -141,7 +144,8 @@ GitHub Actions runs every test, including the schema test, on Python 3.11 to 3.1
 
 ## Roadmap
 
-- [ ] Real time chat updates instead of loading the conversation on page load
+- [x] Chat updates while a conversation is open, by checking for new messages every few seconds
+- [ ] Push based chat updates, so that new messages arrive without the page checking for them
 - [x] Skill based ranking of the swipe queue rather than returning the first available profile
 - [x] An environment aware API base URL so the app can be deployed
 - [x] Automated tests for the matching logic

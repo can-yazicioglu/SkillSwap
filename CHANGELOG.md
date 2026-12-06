@@ -9,14 +9,24 @@
 - `requirements-dev.txt` for the test tools. `requirements.txt` now pins the direct dependencies to exact versions, which need Python 3.11 or newer.
 - The swipe queue ranks people by how well their skills fit yours, instead of showing whoever comes first. Two-way swaps come first: people who teach a skill you want to learn and want to learn a skill you teach. Then come people with more fitting skills, counting both what they can teach you and what they want to learn from you, and for equal counts whoever can teach you more. Everyone else follows in the order used before. Skills match when their names are exactly the same, and blank names that older versions saved never match.
 - The swipe card says what the person can teach you and what they want to learn from you, and highlights those skills. `GET /api/swipe` returns them in two new fields, `can_teach_you` and `wants_to_learn_from_you`.
+- The chat checks for new messages every three seconds while it is open, so replies appear without reloading the page. It stops checking while the tab is hidden and checks at once when the tab is shown again or the connection returns. When the server cannot be reached or gives no answer within 15 seconds, the chat says so under the messages and waits longer between tries, up to a minute. `GET /api/chat` takes a new optional `after` parameter, a message id, and then returns only messages with a greater id.
+- `POST /api/chat` returns the saved message in a new `message` field, in the same form as `GET /api/chat` returns messages.
+- The chat says when a conversation has no messages yet, and why it cannot be used when the other user is not found or the session has ended.
 
 ### Changed
 
 - Skill names can have at most 100 characters, and the profile page stops at that length.
 - Screen readers read form errors with their fields on the signup and login pages, and fields with an error are marked as invalid. After a failed signup the focus goes to the username field when the name is taken and otherwise back to the button. The notice about confirming the email address takes the focus, so screen readers read it.
+- Screen readers read new chat messages as they arrive, and the chat's back link, message field and heading have names. After a click on Send the focus goes back to the message field.
+- Sending a message no longer shows a "Message sent!" toast, since the message appears in the conversation at once, with the time the server saved it.
+- When Supabase Auth is down, busy or cannot be reached, `/api` routes answer 503 with "Sign-in could not be checked. Try again in a moment." instead of 401 "Not authenticated", since the token may well be good. Tokens that Supabase Auth refuses still get 401.
 
 ### Fixed
 
+- A conversation with more than 1,000 messages never showed its newest ones, since Supabase returns at most 1,000 rows for one request by default. The API now reads a conversation in pages.
+- A quick double Enter or double click on Send sent a message twice.
+- When a session had expired and could not be renewed because Supabase Auth was out of reach, for example while offline, the next API request sent the user to the login page. It now fails like any request without a connection, and a later try can renew the session.
+- The chat kept showing "Loading..." when the conversation could not be loaded, and failed with an error when opened without a username. A message that could not be sent for lack of a connection showed "Failed to fetch", and now asks to check the connection.
 - Signing up with a username that someone already had failed with "Database error saving new user". The signup form now says that the name is taken and asks for another one.
 - When Supabase asks new users to confirm their email address, as new projects do, the signup page said "Account created!" and went on to profile setup, which sent the user to the login page without saying why. The page now asks them to confirm their address and then log in.
 - A double click on Create Account sent the signup twice.
