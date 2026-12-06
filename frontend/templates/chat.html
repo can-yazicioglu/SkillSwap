@@ -26,10 +26,10 @@
     <div style="display: flex; flex-direction: column; height: calc(100vh - 70px);">
         <!-- Chat Header -->
         <div style="background: white; padding: 1rem; border-bottom: 1px solid #e5e7eb; display: flex; align-items: center; gap: 1rem;">
-            <a href="/matches" style="color: #1f2937; text-decoration: none; font-size: 1.5rem;">←</a>
-            <div id="chat-avatar" style="width: 45px; height: 45px; border-radius: 50%; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); display: flex; align-items: center; justify-content: center; color: white;"></div>
+            <a href="/matches" aria-label="Back to matches" style="color: #1f2937; text-decoration: none; font-size: 1.5rem;">←</a>
+            <div id="chat-avatar" aria-hidden="true" style="width: 45px; height: 45px; border-radius: 50%; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); display: flex; align-items: center; justify-content: center; color: white;"></div>
             <div>
-                <div id="chat-username" style="font-weight: bold;">Loading...</div>
+                <div id="chat-username" role="heading" aria-level="1" style="font-weight: bold;">Loading...</div>
             </div>
         </div>
 
@@ -38,8 +38,8 @@
 
         <!-- Chat Input -->
         <div style="background: white; padding: 1rem; border-top: 1px solid #e5e7eb; display: flex; gap: 0.5rem;">
-            <input type="text" id="message-input" class="form-input" placeholder="Type a message..." style="flex: 1;">
-            <button id="send-btn" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; border: none; padding: 0.75rem 1.5rem; border-radius: 8px; cursor: pointer; font-weight: bold;">Send</button>
+            <input type="text" id="message-input" class="form-input" placeholder="Type a message..." aria-label="Message" autocomplete="off" style="flex: 1;">
+            <button type="button" id="send-btn" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; border: none; padding: 0.75rem 1.5rem; border-radius: 8px; cursor: pointer; font-weight: bold;">Send</button>
         </div>
     </div>
 

@@ -31,13 +31,40 @@ async function redirectIfLoggedIn() {
 
 // --- API Helper Function ---
 
-async function api(endpoint, method = "GET", body = null) {
-  const { data: { session } } = await supabase.auth.getSession();
+// Waits for the promise, or fails as fetch does when the signal aborts first
+function unlessAborted(promise, signal) {
+  if (!signal) return promise;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+    if (signal.aborted) {
+      abort();
+      return;
+    }
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
 
-  // Throw instead of returning nothing, so a caller cannot mistake this for a success
+// signal, if given, can cancel the request, as with fetch.
+async function api(endpoint, method = "GET", body = null, { signal } = {}) {
+  // Renewing an expired session can take a while without a connection, so the
+  // signal ends that wait too
+  const { data: { session }, error: sessionError } = await unlessAborted(supabase.auth.getSession(), signal);
+
+  // supabase-js could not renew the session because Supabase Auth was out of
+  // reach, for example while offline. It keeps the session for a later try, so
+  // this is no reason to log in again. Like a network error, this has no status.
+  if (!session && sessionError?.name === "AuthRetryableFetchError") {
+    throw new Error("Your session could not be renewed. Check your connection and try again.");
+  }
+
+  // Throw instead of returning nothing, so a caller cannot mistake this for a success.
+  // The status is the one the server gives a request without a session.
   if (!session) {
     window.location.href = '/login';
-    throw new Error("Please log in again");
+    const error = new Error("Please log in again");
+    error.status = 401;
+    throw error;
   }
 
   const options = {
@@ -45,7 +72,8 @@ async function api(endpoint, method = "GET", body = null) {
     headers: {
       "Content-Type": "application/json",
       "Authorization": `Bearer ${session.access_token}`
-    }
+    },
+    signal
   }
 
   if (body) options.body = JSON.stringify(body);
@@ -55,7 +83,10 @@ async function api(endpoint, method = "GET", body = null) {
 
     if (!response.ok) {
       const data = await response.json().catch(() => null);
-      throw new Error(errorMessage(data, response.status));
+      const error = new Error(errorMessage(data, response.status));
+      // Lets a caller tell a refusal from a server error. A network error has no status.
+      error.status = response.status;
+      throw error;
     }
 
     return await response.json();

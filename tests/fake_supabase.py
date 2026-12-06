@@ -180,6 +180,10 @@ class FakeSupabase(httpx.BaseTransport):
         except PostgrestError as error:
             raise AssertionError(f"{error.code}: {error.message}") from error
 
+    def pass_time(self, seconds: float) -> None:
+        """Moves the database's clock on, as if that many seconds passed before the next write."""
+        self._clock += timedelta(seconds=seconds)
+
     def rows(self, table: str, **equal_to) -> list[dict]:
         """Returns copies of the rows whose columns equal the given values."""
         return [dict(row) for row in self.tables[table]

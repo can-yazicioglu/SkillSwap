@@ -582,6 +582,40 @@ textarea.form-input {
   flex: 1;
 }
 
+/* The note in a conversation that is loading or empty, and the line under the
+   messages that says when they cannot be loaded. The page background is a
+   gradient, so both have their own background that keeps the text readable. */
+.chat-notice {
+  margin: auto;
+  padding: 12px 20px;
+  border-radius: var(--radius-md);
+  background: var(--bg-white);
+  color: var(--text-dark);
+  text-align: center;
+}
+
+.chat-status {
+  background: #FFF8E1;
+  color: #5D4300;
+  font-size: 0.9rem;
+  text-align: center;
+}
+
+.chat-status:not(:empty) {
+  padding: 8px 16px;
+}
+
+.chat-status.chat-status-error {
+  background: #FDECEA;
+  color: #8E1B1B;
+}
+
+/* The send button is styled in chat.html. This shows when it waits for a
+   message to be sent, or when the chat cannot be used. */
+#send-btn:disabled {
+  opacity: 0.5;
+}
+
 .match-item {
   display: flex;
   gap: 1rem;

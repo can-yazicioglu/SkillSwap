@@ -8,6 +8,12 @@
 // with that access token, and {} asks the user to confirm their email address
 // first, as a new Supabase project does. { delay } waits that many
 // milliseconds before answering.
+//
+// getSession answers with no session and the error in
+// window.supabaseStubSessionError when a test sets it, as supabase-js does
+// when it cannot renew an expired session. It first waits for the promise in
+// window.supabaseStubSessionWait if a test sets one, as supabase-js does while
+// it renews the session.
 const TOKEN_KEY = "skillswap-test-token";
 
 function record(name, details = {}) {
@@ -20,6 +26,10 @@ export function createClient(url, key) {
   return {
     auth: {
       async getSession() {
+        if (window.supabaseStubSessionWait) await window.supabaseStubSessionWait;
+        if (window.supabaseStubSessionError) {
+          return { data: { session: null }, error: window.supabaseStubSessionError };
+        }
         const token = localStorage.getItem(TOKEN_KEY);
         return { data: { session: token ? { access_token: token } : null }, error: null };
       },

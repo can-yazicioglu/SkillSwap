@@ -9,6 +9,7 @@ import re
 import socket
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
@@ -19,6 +20,7 @@ from playwright.sync_api import expect, sync_playwright
 
 import main
 from backend.database import save_profile
+from test_messages import MESSAGE_TIMES, SENT_ORDER
 
 STUB = (Path(__file__).resolve().parent / "supabase_stub.js").read_text()
 SUPABASE_JS = "https://esm.sh/@supabase/supabase-js@2"
@@ -317,6 +319,673 @@ def test_user_content_is_shown_as_text_and_never_run(fake, open_page, alice, car
         expect(page.locator(selector).first).to_have_text(text)
         assert page.locator("img[src=x]").count() == 0
         assert page.evaluate("window.injected") is None
+
+
+# The chat checks for new messages every three seconds. The tests stop the
+# page's clock and move it on to make the page check, and the page records the
+# after value of each conversation read as it sends it.
+POLL = 3000
+CLOCK_START = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+RECORD_CHAT_READS = """
+window.chatReads = [];
+const pageFetch = window.fetch;
+window.fetch = function (resource, options) {
+  const url = new URL(String(resource), location.href);
+  if (url.pathname === "/api/chat" && (options?.method ?? "GET") === "GET") {
+    window.chatReads.push(url.searchParams.get("after"));
+  }
+  return pageFetch.apply(this, arguments);
+};
+"""
+BUBBLES = "#message-list :is(.message-sent, .message-received)"
+MESSAGE_TEXTS = f"{BUBBLES} > div:first-child"
+NOTICE = "#message-list .chat-notice"
+STATUS = "#chat-status"
+
+
+def open_chat(open_page, user, username, before_load=None):
+    """Opens the chat with the page's clock stopped, so that it checks only when the test moves the clock."""
+    def prepare(page):
+        page.clock.install(time=CLOCK_START)
+        page.clock.pause_at(CLOCK_START + timedelta(seconds=1))
+        page.add_init_script(RECORD_CHAT_READS)
+        if before_load is not None:
+            before_load(page)
+
+    path = "/chat" if username is None else f"/chat?username={quote(username)}"
+    return open_page(user, path, before_load=prepare)
+
+
+def chat_reads(page):
+    """The after value of each conversation read the page has sent"""
+    return page.evaluate("window.chatReads")
+
+
+def message(fake, sender, receiver, content, sent_at=None):
+    row = {"sender_id": sender.id, "receiver_id": receiver.id, "content": content}
+    if sent_at is not None:
+        row["sent_at"] = sent_at
+    return fake.insert("messages", row)
+
+
+def matched(fake, user, other):
+    like(fake, user, other)
+    like(fake, other, user)
+
+
+def set_hidden(page, hidden):
+    """Hides or shows the page as switching tabs would"""
+    page.evaluate("""hidden => {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+        Object.defineProperty(document, "visibilityState", { configurable: true,
+            get: () => hidden ? "hidden" : "visible" });
+        document.dispatchEvent(new Event("visibilitychange"));
+    }""", hidden)
+
+
+def fail_chat_reads(page, **response):
+    """Answers every conversation read with this response"""
+    page.route(lambda url: urlparse(url).path == "/api/chat",
+               lambda route: route.fulfill(**response) if route.request.method == "GET" else route.fallback())
+
+
+def test_new_messages_appear_without_a_reload(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    message(fake, bob, alice, "Hi Alice")
+    page = open_chat(open_page, alice, "bob")
+    texts = page.locator(MESSAGE_TEXTS)
+    expect(texts).to_have_text(["Hi Alice"])
+
+    message(fake, bob, alice, "Guitar on Friday?")
+    page.clock.run_for(POLL)
+    expect(texts).to_have_text(["Hi Alice", "Guitar on Friday?"])
+    expect(page.locator(f"{BUBBLES}.message-received")).to_have_count(2)
+
+    # Recent messages are asked for again, and each is still shown once. A
+    # message sent from another device shows as sent.
+    message(fake, alice, bob, "Yes, at six")
+    page.clock.run_for(POLL)
+    expect(texts).to_have_text(["Hi Alice", "Guitar on Friday?", "Yes, at six"])
+    expect(page.locator(f"{BUBBLES}.message-sent")).to_have_text([re.compile(r"^Yes, at six")])
+    assert chat_reads(page) == ["0", "0", "0"]
+    assert error_alerts(page) == []
+
+
+def test_a_message_saved_after_a_newer_one_still_appears_in_its_place(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+
+    # Bob sends two messages at once. The database numbers "first" before
+    # "second", but "second" is saved first, so a check sees it alone.
+    first = message(fake, bob, alice, "first")
+    second = message(fake, bob, alice, "second")
+    assert first["id"] < second["id"] and first["sent_at"] < second["sent_at"]
+    [saving] = [row for row in fake.tables["messages"] if row["id"] == first["id"]]
+    fake.tables["messages"].remove(saving)
+    page.clock.run_for(POLL)
+    texts = page.locator(MESSAGE_TEXTS)
+    expect(texts).to_have_text(["second"])
+
+    fake.tables["messages"].append(saving)
+    page.clock.run_for(POLL)
+    expect(texts).to_have_text(["first", "second"])
+
+
+def test_only_recent_messages_are_asked_for_again(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    message(fake, bob, alice, "one", "2026-01-01T10:00:00+00:00")
+    message(fake, alice, bob, "two", "2026-01-01T10:00:30+00:00")
+    message(fake, bob, alice, "three", "2026-01-01T11:00:00+00:00")
+    message(fake, alice, bob, "four", "2026-01-01T11:00:30+00:00")
+    page = open_chat(open_page, alice, "bob")
+    texts = page.locator(MESSAGE_TEXTS)
+    expect(texts).to_have_count(4)
+
+    # One and two were sent over a minute before the newest message, so no
+    # message with a lower id can still be on its way
+    message(fake, bob, alice, "five", "2026-01-01T11:00:40+00:00")
+    page.clock.run_for(POLL)
+    expect(texts).to_have_count(5)
+    assert chat_reads(page) == ["0", "2"]
+
+    # A message is settled too once a check that worked was sent a minute
+    # after the page showed it. The first check after a minute on the page
+    # settles the messages shown before, five included, for the next check,
+    # but not six, which that check brings.
+    message(fake, bob, alice, "six", "2026-01-01T11:00:50+00:00")
+    page.clock.fast_forward(61000)
+    expect(texts).to_have_count(6)
+    message(fake, alice, bob, "seven", "2026-01-01T11:00:55+00:00")
+    page.clock.run_for(POLL)
+    expect(texts).to_have_text(["one", "two", "three", "four", "five", "six", "seven"])
+    assert chat_reads(page) == ["0", "2", "2", "5"]
+
+
+def test_a_message_that_came_while_the_page_was_hidden_appears(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    # Bob's message comes just before Alice sends hers and puts the page away
+    message(fake, bob, alice, "Are you free on Friday?")
+    page.fill("#message-input", "Talk later")
+    page.press("#message-input", "Enter")
+    texts = page.locator(MESSAGE_TEXTS)
+    expect(texts).to_have_text(["Talk later"])
+    set_hidden(page, True)
+    page.clock.run_for(61000)
+
+    # A minute on the page does not settle her message, since no check was
+    # sent in that time, so the check when she comes back still asks for Bob's
+    set_hidden(page, False)
+    expect(texts).to_have_text(["Are you free on Friday?", "Talk later"])
+    assert chat_reads(page) == ["0", "0"]
+
+
+def test_a_message_that_came_while_checks_failed_appears(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    message(fake, bob, alice, "Hi Alice")
+    page = open_chat(open_page, alice, "bob")
+    texts = page.locator(MESSAGE_TEXTS)
+    expect(texts).to_have_text(["Hi Alice"])
+    fail_chat_reads(page, status=503, content_type="text/plain", body="Service Unavailable")
+    message(fake, bob, alice, "Are you free on Friday?")
+    page.fill("#message-input", "Hello?")
+    page.press("#message-input", "Enter")
+    expect(texts).to_have_text(["Hi Alice", "Hello?"])
+
+    # Checks fail for over two minutes while Alice's messages still go through
+    page.clock.run_for(POLL)
+    status = page.locator(STATUS)
+    for seconds in (6, 12, 24, 48):
+        expect(status).to_have_text(f"New messages could not be loaded. Trying again in {seconds} seconds.")
+        page.clock.run_for(seconds * 1000)
+    expect(status).to_have_text("New messages could not be loaded. Trying again in 60 seconds.")
+    page.unroute_all()
+    page.clock.run_for(60000)
+    expect(texts).to_have_text(["Hi Alice", "Are you free on Friday?", "Hello?"])
+    expect(status).to_have_text("")
+    assert chat_reads(page)[-1] == "0"
+
+
+def test_a_sent_message_does_not_settle_the_messages_before_it(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    message(fake, bob, alice, "Hi Alice")
+    page = open_chat(open_page, alice, "bob")
+    texts = page.locator(MESSAGE_TEXTS)
+    expect(texts).to_have_text(["Hi Alice"])
+    fail_chat_reads(page, status=503, content_type="text/plain", body="Service Unavailable")
+    message(fake, bob, alice, "Are you free on Friday?")
+    page.fill("#message-input", "Hello?")
+    page.press("#message-input", "Enter")
+    expect(texts).to_have_text(["Hi Alice", "Hello?"])
+
+    # Alice's next message is sent over a minute after her first, but only a
+    # check shows which messages the database has saved, so it settles nothing
+    fake.pass_time(61)
+    page.fill("#message-input", "Anyone there?")
+    page.press("#message-input", "Enter")
+    expect(texts).to_have_text(["Hi Alice", "Hello?", "Anyone there?"])
+    page.unroute_all()
+    page.clock.run_for(POLL)
+    expect(texts).to_have_text(["Hi Alice", "Are you free on Friday?", "Hello?", "Anyone there?"])
+    assert chat_reads(page) == ["0", "0"]
+
+
+def test_a_message_sent_before_the_conversation_loads_does_not_hide_it(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    message(fake, bob, alice, "Hi Alice")
+    message(fake, bob, alice, "Guitar on Friday?")
+    page = open_chat(open_page, alice, "bob", before_load=lambda page: fail_chat_reads(
+        page, status=503, content_type="text/plain", body="Service Unavailable"))
+    status = page.locator(STATUS)
+    expect(status).to_have_text("Messages could not be loaded. Trying again in 6 seconds.")
+    page.fill("#message-input", "Yes, at six")
+    page.press("#message-input", "Enter")
+    texts = page.locator(MESSAGE_TEXTS)
+    expect(texts).to_have_text(["Yes, at six"])
+
+    # The conversation loads in full when the checks work again, over two minutes later
+    for seconds in (6, 12, 24, 48):
+        expect(status).to_have_text(f"Messages could not be loaded. Trying again in {seconds} seconds.")
+        page.clock.run_for(seconds * 1000)
+    expect(status).to_have_text("Messages could not be loaded. Trying again in 60 seconds.")
+    page.unroute_all()
+    page.clock.run_for(60000)
+    expect(texts).to_have_text(["Hi Alice", "Guitar on Friday?", "Yes, at six"])
+    expect(status).to_have_text("")
+    assert set(chat_reads(page)) == {"0"}
+
+
+def test_a_check_that_gets_no_answer_is_given_up_and_tried_again(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    held = []
+    page.route(lambda url: urlparse(url).path == "/api/chat",
+               lambda route: route.fallback() if held else held.append(route))
+    page.clock.run_for(POLL)
+    deadline = time.monotonic() + 10
+    while not held:
+        assert time.monotonic() < deadline, "the page did not check for new messages"
+        page.wait_for_timeout(20)
+
+    status = page.locator(STATUS)
+    page.clock.run_for(14999)
+    page.wait_for_timeout(200)
+    expect(status).to_have_text("")
+    page.clock.run_for(1)
+    expect(status).to_have_text("New messages could not be loaded. Trying again in 6 seconds.")
+    message(fake, bob, alice, "Hello?")
+    page.clock.run_for(6000)
+    texts = page.locator(MESSAGE_TEXTS)
+    expect(texts).to_have_text(["Hello?"])
+    expect(status).to_have_text("")
+    assert len(chat_reads(page)) == 3
+
+    # The same goes for a check that waits for supabase-js to renew the session
+    page.evaluate("""() => { window.supabaseStubSessionWait = new Promise((resolve) => {
+        window.renewSession = resolve; }); }""")
+    page.clock.run_for(POLL)
+    page.clock.run_for(14999)
+    page.wait_for_timeout(200)
+    expect(status).to_have_text("")
+    page.clock.run_for(1)
+    expect(status).to_have_text("New messages could not be loaded. Trying again in 6 seconds.")
+    page.evaluate("() => { window.supabaseStubSessionWait = null; window.renewSession(); }")
+    message(fake, bob, alice, "Still there?")
+    page.clock.run_for(6000)
+    expect(texts).to_have_text(["Hello?", "Still there?"])
+    expect(status).to_have_text("")
+
+
+def test_a_session_that_cannot_be_renewed_for_now_is_tried_again(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    # What supabase-js answers when the access token has expired and Supabase
+    # Auth cannot be reached to renew it. It keeps the session for a later try.
+    page.evaluate("""() => { window.supabaseStubSessionError = {
+        name: "AuthRetryableFetchError", message: "Failed to fetch", status: 0 }; }""")
+    page.clock.run_for(POLL)
+    status = page.locator(STATUS)
+    expect(status).to_have_text("New messages could not be loaded. Trying again in 6 seconds.")
+    page.fill("#message-input", "Hello?")
+    page.press("#message-input", "Enter")
+    expect(page.locator(".alert-error")).to_have_text(
+        "The message could not be sent. Check your connection and try again.")
+    expect(page.locator("#message-input")).to_have_value("Hello?")
+
+    page.evaluate("() => { window.supabaseStubSessionError = null; }")
+    message(fake, bob, alice, "Back online")
+    page.clock.run_for(6000)
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Back online"])
+    expect(status).to_have_text("")
+    assert urlparse(page.url).path == "/chat"
+
+    # A session that Supabase Auth refused to renew is gone, so the page goes to the login
+    page.route(lambda url: urlparse(url).path == "/login",
+               lambda route: route.fulfill(content_type="text/html", body="<title>Login</title>"))
+    page.evaluate("""() => {
+        localStorage.removeItem("skillswap-test-token");
+        window.supabaseStubSessionError = { name: "AuthApiError", message: "Invalid Refresh Token", status: 400 };
+    }""")
+    page.clock.run_for(POLL)
+    expect(page).to_have_url(re.compile(r"/login$"))
+
+
+def test_messages_are_shown_in_the_order_the_api_gives_them(fake, api, open_page, alice, bob):
+    matched(fake, alice, bob)
+    for content, sent_at in MESSAGE_TIMES:
+        fake.insert("messages", {"sender_id": bob.id, "receiver_id": alice.id, "content": content, "sent_at": sent_at})
+    page = open_chat(open_page, alice, "bob")
+    texts = page.locator(MESSAGE_TEXTS)
+    expect(texts).to_have_text(SENT_ORDER)
+
+    # Messages that arrive later go to their places as well
+    message(fake, bob, alice, "newest", "2026-03-01T09:30:00+00:00")
+    message(fake, alice, bob, "late arrival", "2026-03-01T08:40:00+00:00")
+    page.clock.run_for(POLL)
+    order = ["-infinity", "Amsterdam in 1930", "ten seconds later in 1930", "first", "second", "second, saved later",
+             "late arrival", "just before third", "third", "just after third", "a microsecond earlier",
+             "a microsecond later", "newest", "infinity", "no time"]
+    expect(texts).to_have_text(order)
+    response = api.get("/api/chat", headers=alice.headers, params={"username": "bob"})
+    assert [row["content"] for row in response.json()] == order
+
+
+def test_a_hidden_page_does_not_check_and_checks_when_shown(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    set_hidden(page, True)
+    message(fake, bob, alice, "Are you there?")
+    page.clock.run_for(10 * POLL)
+    assert chat_reads(page) == ["0"]
+
+    # Coming back checks at once, without waiting for the clock
+    set_hidden(page, False)
+    texts = page.locator(MESSAGE_TEXTS)
+    expect(texts).to_have_text(["Are you there?"])
+    expect(page.locator(NOTICE)).to_have_count(0)
+    assert chat_reads(page) == ["0", "0"]
+
+    # A check that is on its way when the page is hidden still shows what it
+    # brings, and no other check follows it
+    held = []
+    page.route(lambda url: urlparse(url).path == "/api/chat",
+               lambda route: route.fallback() if held else held.append(route))
+    page.clock.run_for(POLL)
+    deadline = time.monotonic() + 10
+    while not held:
+        assert time.monotonic() < deadline, "the page did not check for new messages"
+        page.wait_for_timeout(20)
+    set_hidden(page, True)
+    message(fake, bob, alice, "Still there?")
+    held[0].fallback()
+    expect(texts).to_have_text(["Are you there?", "Still there?"])
+    page.clock.run_for(10 * POLL)
+    assert len(chat_reads(page)) == 3
+
+
+def test_failed_checks_are_tried_again_less_and_less_often(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    fail_chat_reads(page, status=500, content_type="text/plain", body="Internal Server Error")
+    status = page.locator(STATUS)
+    expect(status).to_have_text("")
+
+    page.clock.run_for(POLL)
+    for checks, seconds in enumerate((6, 12, 24, 48, 60), start=2):
+        expect(status).to_have_text(f"New messages could not be loaded. Trying again in {seconds} seconds.")
+        assert contrast(status) >= 4.5
+        assert len(chat_reads(page)) == checks
+        page.clock.run_for(seconds * 1000 - 1)
+        assert len(chat_reads(page)) == checks
+        if seconds == 60:
+            page.unroute_all()
+            message(fake, bob, alice, "Back again")
+        page.clock.run_for(1)
+        assert len(chat_reads(page)) == checks + 1
+        expect(page.locator("#message-input")).to_be_enabled()
+
+    # A check that works clears the line, and the next one comes at the usual time
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Back again"])
+    expect(status).to_have_text("")
+    page.clock.run_for(POLL - 1)
+    assert len(chat_reads(page)) == 7
+    # When that one fails, the waits start again from the shortest
+    fail_chat_reads(page, status=500, content_type="text/plain", body="Internal Server Error")
+    page.clock.run_for(1)
+    assert len(chat_reads(page)) == 8
+    expect(status).to_have_text("New messages could not be loaded. Trying again in 6 seconds.")
+    assert error_alerts(page) == []
+
+
+def test_a_check_after_the_connection_returns_comes_at_once(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    page.context.set_offline(True)
+    page.clock.run_for(POLL)
+    status = page.locator(STATUS)
+    expect(status).to_have_text("New messages could not be loaded. Trying again in 6 seconds.")
+
+    message(fake, bob, alice, "Hello?")
+    page.context.set_offline(False)
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Hello?"])
+    expect(status).to_have_text("")
+    assert len(chat_reads(page)) == 3
+
+
+def test_a_conversation_that_cannot_load_says_so_and_tries_again(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    message(fake, bob, alice, "Hi Alice")
+    page = open_chat(open_page, alice, "bob", before_load=lambda page: fail_chat_reads(
+        page, status=503, content_type="text/plain", body="Service Unavailable"))
+    status = page.locator(STATUS)
+    expect(status).to_have_text("Messages could not be loaded. Trying again in 6 seconds.")
+    expect(page.locator(NOTICE)).to_have_text("Loading messages...")
+    expect(page.locator("#chat-username")).to_have_text("bob")
+
+    page.unroute_all()
+    page.clock.run_for(6000)
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Hi Alice"])
+    expect(status).to_have_text("")
+    expect(page.locator(NOTICE)).to_have_count(0)
+
+
+@pytest.mark.parametrize("status_code, detail", [
+    (403, "You can only read conversations with users you have matched with"),
+    (404, "User not found"),
+    (401, "Not authenticated"),
+])
+def test_the_chat_stops_when_the_conversation_is_closed(fake, open_page, alice, bob, status_code, detail):
+    matched(fake, alice, bob)
+    message(fake, bob, alice, "Hi Alice")
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Hi Alice"])
+    fail_chat_reads(page, status=status_code, json={"detail": detail})
+    page.clock.run_for(POLL)
+
+    status = page.locator(STATUS)
+    expect(status).to_have_text(detail)
+    expect(status).to_have_class(re.compile(r"\bchat-status-error\b"))
+    assert contrast(status) >= 4.5
+    expect(page.locator("#message-input")).to_be_disabled()
+    expect(page.locator("#send-btn")).to_be_disabled()
+    # Messages already shown stay, and the page stops asking
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Hi Alice"])
+    page.clock.run_for(20 * POLL)
+    assert len(chat_reads(page)) == 2
+
+
+def test_a_chat_with_an_unknown_or_missing_user_says_why(fake, open_page, alice):
+    page = open_chat(open_page, alice, "nobody")
+    expect(page.locator(STATUS)).to_have_text("User not found")
+    expect(page.locator("#chat-username")).to_have_text("nobody")
+    expect(page.locator(NOTICE)).to_have_count(0)
+    expect(page.locator("#message-input")).to_be_disabled()
+
+    page = open_chat(open_page, alice, None)
+    expect(page.locator(STATUS)).to_have_text("Choose someone to chat with from your matches.")
+    expect(page.locator("#chat-username")).to_have_text("Chat")
+    expect(page.locator("#send-btn")).to_be_disabled()
+    page.clock.run_for(5 * POLL)
+    assert chat_reads(page) == []
+    assert error_alerts(page) == []
+
+
+def test_an_empty_conversation_invites_the_first_message(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    notice = page.locator(NOTICE)
+    expect(notice).to_have_text("No messages yet. Say hello!")
+    assert contrast(notice) >= 4.5
+    page.fill("#message-input", "Hello Bob")
+    page.press("#message-input", "Enter")
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Hello Bob"])
+    expect(notice).to_have_count(0)
+    # The message comes from the server's answer, before the next check
+    assert chat_reads(page) == ["0"]
+    assert [row["content"] for row in fake.rows("messages")] == ["Hello Bob"]
+    # No toast for a message that is plainly in the conversation
+    assert page.evaluate("window.shownAlerts") == []
+
+
+def test_the_chat_is_labelled_for_screen_readers(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    message(fake, bob, alice, "Hi Alice")
+    held = []
+
+    def hold_first_read(route):
+        if route.request.method == "GET" and not held:
+            held.append(route)
+        else:
+            route.fallback()
+
+    page = open_chat(open_page, alice, "bob", before_load=lambda page: page.route(
+        lambda url: urlparse(url).path == "/api/chat", hold_first_read))
+    deadline = time.monotonic() + 10
+    while not held:
+        assert time.monotonic() < deadline, "the page did not load the conversation"
+        page.wait_for_timeout(20)
+    # The list becomes a log, which screen readers read new messages from, once
+    # the conversation has loaded, so they do not read all of it
+    messages = page.locator("#message-list")
+    expect(page.locator(NOTICE)).to_have_text("Loading messages...")
+    expect(messages).not_to_have_attribute("role", "log")
+    held[0].fallback()
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Hi Alice"])
+    expect(messages).to_have_role("log")
+    expect(messages).to_have_accessible_name("Messages with bob")
+    expect(page.get_by_role("heading", name="bob")).to_be_visible()
+    expect(page.get_by_role("link", name="Back to matches")).to_have_attribute("href", "/matches")
+    expect(page.get_by_role("textbox", name="Message")).to_be_editable()
+    expect(page.locator(STATUS)).to_have_role("status")
+
+
+def test_a_double_enter_sends_a_message_once(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    held = []
+
+    def hold_first_send(route):
+        if route.request.method == "POST" and not held:
+            held.append(route)
+        else:
+            route.fallback()
+
+    page = open_chat(open_page, alice, "bob",
+                     before_load=lambda page: page.route(lambda url: urlparse(url).path == "/api/chat", hold_first_send))
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    page.fill("#message-input", "Guitar on Friday?")
+    page.press("#message-input", "Enter")
+    deadline = time.monotonic() + 10
+    while not held:
+        assert time.monotonic() < deadline, "the page did not send the message"
+        page.wait_for_timeout(20)
+    page.press("#message-input", "Enter")
+    expect(page.locator("#send-btn")).to_be_disabled()
+    # What is typed while the message is on its way stays in the input
+    page.fill("#message-input", "Or Saturday")
+    held[0].fallback()
+
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Guitar on Friday?"])
+    expect(page.locator("#send-btn")).to_be_enabled()
+    expect(page.locator("#message-input")).to_have_value("Or Saturday")
+    page.wait_for_timeout(500)
+    assert [row["content"] for row in fake.rows("messages")] == ["Guitar on Friday?"]
+    expect(page.locator(MESSAGE_TEXTS)).to_have_count(1)
+
+
+def test_the_send_button_gives_the_focus_back_to_the_input(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    page.fill("#message-input", "See you there")
+    page.dblclick("#send-btn")
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["See you there"])
+    expect(page.locator("#message-input")).to_be_focused()
+    expect(page.locator("#message-input")).to_have_value("")
+    page.wait_for_timeout(500)
+    assert [row["content"] for row in fake.rows("messages")] == ["See you there"]
+
+
+@pytest.mark.parametrize("response, alert", [
+    ({"status": 500, "content_type": "text/plain", "body": "Internal Server Error"}, "Something went wrong (error 500)"),
+    ({"status": 422, "json": {"detail": [{"msg": "Text cannot contain NUL characters"}]}},
+     "Text cannot contain NUL characters"),
+    (None, "The message could not be sent. Check your connection and try again."),
+])
+def test_a_message_that_is_not_sent_stays_in_the_input(fake, open_page, alice, bob, response, alert):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    page.route(lambda url: urlparse(url).path == "/api/chat",
+               lambda route: (route.abort() if response is None else route.fulfill(**response))
+               if route.request.method == "POST" else route.fallback())
+    page.fill("#message-input", "Guitar on Friday?")
+    page.press("#message-input", "Enter")
+    expect(page.locator(".alert-error")).to_have_text(alert)
+    expect(page.locator("#message-input")).to_have_value("Guitar on Friday?")
+    expect(page.locator("#send-btn")).to_be_enabled()
+    expect(page.locator(MESSAGE_TEXTS)).to_have_count(0)
+    expect(page.locator(STATUS)).to_have_text("")
+
+
+def test_a_send_to_a_closed_conversation_stops_the_chat(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    detail = "You can only message users you have matched with"
+    page.route(lambda url: urlparse(url).path == "/api/chat",
+               lambda route: route.fulfill(status=403, json={"detail": detail})
+               if route.request.method == "POST" else route.fallback())
+    page.fill("#message-input", "Hello?")
+    page.press("#message-input", "Enter")
+    expect(page.locator(STATUS)).to_have_text(detail)
+    expect(page.locator("#message-input")).to_be_disabled()
+    expect(page.locator("#message-input")).to_have_value("Hello?")
+    page.clock.run_for(10 * POLL)
+    assert chat_reads(page) == ["0"]
+
+
+def test_new_messages_scroll_into_view_only_at_the_bottom(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    for number in range(40):
+        message(fake, bob, alice, f"message {number}")
+    page = open_chat(open_page, alice, "bob")
+    messages = page.locator("#message-list")
+    expect(page.locator(MESSAGE_TEXTS)).to_have_count(40)
+    at_bottom = "list => list.scrollHeight - list.scrollTop - list.clientHeight < 2"
+    assert messages.evaluate(at_bottom)
+
+    # Someone reading older messages keeps their place
+    messages.evaluate("list => { list.scrollTop = 0; }")
+    message(fake, bob, alice, "while reading")
+    page.clock.run_for(POLL)
+    expect(page.locator(MESSAGE_TEXTS).last).to_have_text("while reading")
+    assert messages.evaluate("list => list.scrollTop") == 0
+
+    messages.evaluate("list => { list.scrollTop = list.scrollHeight; }")
+    message(fake, bob, alice, "at the bottom")
+    page.clock.run_for(POLL)
+    expect(page.locator(MESSAGE_TEXTS).last).to_have_text("at the bottom")
+    assert messages.evaluate(at_bottom)
+
+    # A message of one's own is always shown
+    messages.evaluate("list => { list.scrollTop = 0; }")
+    page.fill("#message-input", "my reply")
+    page.press("#message-input", "Enter")
+    expect(page.locator(MESSAGE_TEXTS).last).to_have_text("my reply")
+    assert messages.evaluate(at_bottom)
+
+
+def test_the_chat_works_with_an_older_copy_of_the_page(fake, open_page, alice, bob):
+    # A browser can keep chat.html from before the live updates and still load the new script
+    old_page = (main.TEMPLATES_DIR / "chat.html").read_text()
+    for added in (' aria-label="Back to matches"', ' aria-hidden="true"', ' role="heading" aria-level="1"',
+                  ' aria-label="Message" autocomplete="off"', ' type="button"'):
+        assert old_page.count(added) == 1
+        old_page = old_page.replace(added, "")
+    matched(fake, alice, bob)
+    message(fake, bob, alice, "Hi Alice")
+
+    def serve_old_page(page):
+        page.route(lambda url: urlparse(url).path == "/chat",
+                   lambda route: route.fulfill(content_type="text/html", body=old_page))
+
+    page = open_chat(open_page, alice, "bob", before_load=serve_old_page)
+    texts = page.locator(MESSAGE_TEXTS)
+    expect(texts).to_have_text(["Hi Alice"])
+    message(fake, bob, alice, "Guitar on Friday?")
+    page.clock.run_for(POLL)
+    expect(texts).to_have_text(["Hi Alice", "Guitar on Friday?"])
+    page.fill("#message-input", "Yes")
+    page.press("#message-input", "Enter")
+    expect(texts).to_have_text(["Hi Alice", "Guitar on Friday?", "Yes"])
+    assert error_alerts(page) == []
 
 
 def open_form(open_page, path, before_load=None):

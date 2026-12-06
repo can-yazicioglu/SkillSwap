@@ -4,7 +4,6 @@ await requireLogin();
 
 const params = new URLSearchParams(window.location.search);
 const otherUsername = params.get('username');
-const messages = await api(`/chat?username=${encodeURIComponent(otherUsername)}`);
 
 const chatAvatar = document.getElementById('chat-avatar');
 const chatUsername = document.getElementById('chat-username');
@@ -15,8 +14,60 @@ const sendButton = document.getElementById('send-btn');
 const RECEIVED_STYLE = 'align-self: flex-start; max-width: 70%; background: #f3f4f6; padding: 0.75rem; border-radius: 15px; border-bottom-left-radius: 5px;';
 const SENT_STYLE = 'align-self: flex-end; max-width: 70%; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 0.75rem; border-radius: 15px; border-bottom-right-radius: 5px;';
 
-chatAvatar.textContent = otherUsername.slice(0, 2);
-chatUsername.textContent = otherUsername;
+// While the page is shown it checks for new messages this often. After a failed
+// check it waits twice as long each time, up to MAX_RETRY_DELAY_MS.
+const POLL_INTERVAL_MS = 3000;
+const MAX_RETRY_DELAY_MS = 60000;
+// The database numbers a message when it starts saving it, so when two are
+// saved at once, the one with the higher number can appear first. A check
+// therefore asks for every message numbered above the highest settled one,
+// and messages that are shown already are skipped. Saving a message takes far
+// less time than this window, and the database sets the time a message was
+// sent when it saves it, as the API has it do. So a message is settled once
+// - it was sent at least this long before the newest message a check brought,
+//   which shows that the database had saved every message numbered before it
+//   by the time of that check, or
+// - a check that worked was sent at least this long after the page showed it.
+// Only checks count, since each one brings every message that is new to it.
+const RECHECK_WINDOW_MS = 60000;
+// A check that gets no answer in this time is given up and tried again. The
+// server reads a long conversation in several requests to the database, and
+// the first rule above needs them close together, so this must stay well
+// below RECHECK_WINDOW_MS.
+const CHECK_TIMEOUT_MS = 15000;
+// Errors that the same request would get again: the session ended, the
+// conversation is not open to this user, or the other user is gone
+const CONVERSATION_CLOSED = [401, 403, 404];
+
+// The messages on the page by id, with their place in the order and the time
+// the page first showed them
+const shown = new Map();
+// The newest time a message that a check brought was sent at, and the time the
+// last check that worked was sent, see RECHECK_WINDOW_MS
+let newestChecked = -Infinity;
+let lastCheckSent = -Infinity;
+let loaded = false;
+let stopped = false;
+let checking = false;
+let sending = false;
+let failures = 0;
+let timer = null;
+
+// The note in the message list and the status line are made here rather than
+// in chat.html, so that an older copy of the page works with this script.
+const notice = document.createElement('p');
+notice.className = 'chat-notice';
+notice.textContent = 'Loading messages...';
+messageList.append(notice);
+
+const statusLine = document.createElement('p');
+statusLine.id = 'chat-status';
+statusLine.className = 'chat-status';
+statusLine.setAttribute('role', 'status');
+messageList.after(statusLine);
+
+chatAvatar.textContent = otherUsername ? otherUsername.slice(0, 2) : '';
+chatUsername.textContent = otherUsername || 'Chat';
 
 // Builds a message bubble with textContent so that message bodies are always
 // rendered as plain text and never parsed as HTML.
@@ -36,55 +87,229 @@ function createMessageBubble(content, timeString, isMine) {
     return messageDiv;
 }
 
-function formatTime(date) {
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+// A time as the database writes it, such as 2026-03-01T08:30:00.25+00:00. Its
+// offset from UTC can have seconds, which Date.parse cannot read, and its
+// fraction of a second has up to six digits, where Date.parse keeps three.
+const DATABASE_TIME = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?([+-])(\d{2}):(\d{2})(?::(\d{2}))?$/;
+
+// Where a message goes in the order the server sends messages in: by the time
+// they were sent, to the microsecond as the database keeps it, then by id.
+// -infinity comes first, then the times the page can read, then the others,
+// such as infinity, and messages without a time last. time is in milliseconds
+// and NaN unless the page can read it.
+function sentOrder(message) {
+    const sentAt = message.sent_at;
+    if (sentAt === null || sentAt === undefined) return { rank: 3, time: NaN, micros: 0 };
+    if (sentAt === '-infinity') return { rank: 0, time: NaN, micros: 0 };
+    const parts = typeof sentAt === 'string' ? DATABASE_TIME.exec(sentAt) : null;
+    const wholeSeconds = parts ? Date.parse(`${parts[1]}Z`) : NaN;
+    if (Number.isNaN(wholeSeconds)) return { rank: 2, time: NaN, micros: 0 };
+    const [, , fraction = '', sign, hours, minutes, seconds = '0'] = parts;
+    const offset = ((Number(hours) * 60 + Number(minutes)) * 60 + Number(seconds)) * 1000;
+    const digits = fraction.padEnd(6, '0');
+    const time = wholeSeconds - (sign === '-' ? -offset : offset) + Number(digits.slice(0, 3));
+    return { rank: 1, time, micros: Number(digits.slice(3, 6)) };
 }
 
-if (messages) {
-    messages.forEach((message) => {
-        const timeString = formatTime(new Date(message.sent_at));
-        const bubble = createMessageBubble(message.content, timeString, message.you !== 0);
-        messageList.appendChild(bubble);
-    });
+function comesBefore(a, b) {
+    if (a.rank !== b.rank) return a.rank < b.rank;
+    if (a.rank === 1 && a.time !== b.time) return a.time < b.time;
+    if (a.rank === 1 && a.micros !== b.micros) return a.micros < b.micros;
+    return a.id < b.id;
+}
 
-    messageList.scrollTop = messageList.scrollHeight;
+function formatTime(time) {
+    if (Number.isNaN(time)) return '';
+    return new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function placeBubble(entry, bubble) {
+    // New messages usually go last, so the search starts at the end
+    let next = null;
+    for (let node = messageList.lastElementChild; node; node = node.previousElementSibling) {
+        const other = shown.get(Number(node.dataset.id));
+        if (other === undefined) continue;
+        if (comesBefore(other, entry)) break;
+        next = node;
+    }
+    messageList.insertBefore(bubble, next);
+}
+
+// Adds the messages that are not shown yet, each in its place. The list
+// scrolls down to them when asked to, or when it was at the bottom already.
+function showMessages(messages, scrollDown) {
+    const atBottom = messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight < 40;
+    const seenAt = performance.now();
+    let added = false;
+    for (const message of messages) {
+        if (shown.has(message.id)) continue;
+        const entry = { id: message.id, ...sentOrder(message), seenAt };
+        shown.set(message.id, entry);
+        const bubble = createMessageBubble(message.content, formatTime(entry.time), message.you !== 0);
+        bubble.dataset.id = message.id;
+        placeBubble(entry, bubble);
+        added = true;
+    }
+    if (!added) return;
+    notice.remove();
+    if (scrollDown || atBottom) {
+        messageList.scrollTop = messageList.scrollHeight;
+    }
+}
+
+// The id at and below which no new message can still appear, see RECHECK_WINDOW_MS
+function settledId() {
+    let settled = 0;
+    for (const entry of shown.values()) {
+        const isSettled = entry.time <= newestChecked - RECHECK_WINDOW_MS
+            || lastCheckSent - entry.seenAt >= RECHECK_WINDOW_MS;
+        if (isSettled && entry.id > settled) settled = entry.id;
+    }
+    return settled;
+}
+
+function setStatus(text, isError = false) {
+    statusLine.textContent = text;
+    statusLine.classList.toggle('chat-status-error', isError);
+}
+
+// Waits before the next check. A hidden page does not check, and checks as
+// soon as it is shown again.
+function schedule(delay) {
+    clearTimeout(timer);
+    timer = null;
+    if (!stopped && !document.hidden) {
+        timer = setTimeout(check, delay);
+    }
+}
+
+function checkNow() {
+    if (stopped || checking || document.hidden) return;
+    clearTimeout(timer);
+    check();
+}
+
+// Loads the conversation the first time, and after that the messages that are new
+async function check() {
+    timer = null;
+    checking = true;
+    const checkSentAt = performance.now();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), CHECK_TIMEOUT_MS);
+    try {
+        const path = `/chat?username=${encodeURIComponent(otherUsername)}&after=${settledId()}`;
+        const messages = await api(path, 'GET', null, { signal: controller.signal });
+        if (stopped) return;
+        failures = 0;
+        lastCheckSent = checkSentAt;
+        for (const message of messages) {
+            const { time } = sentOrder(message);
+            if (time > newestChecked) newestChecked = time;
+        }
+        setStatus('');
+        showMessages(messages, !loaded);
+        if (!loaded) {
+            loaded = true;
+            if (shown.size === 0) notice.textContent = 'No messages yet. Say hello!';
+            // Screen readers read each message added from now on, but not the
+            // whole conversation on the first load
+            messageList.setAttribute('role', 'log');
+            messageList.setAttribute('aria-label', `Messages with ${otherUsername}`);
+        }
+        schedule(POLL_INTERVAL_MS);
+    } catch (error) {
+        if (stopped) return;
+        // A refusal would come again, for example for a closed conversation or
+        // a username the server cannot read. Timeouts, rate limits and server
+        // errors can pass.
+        if (error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) {
+            stop(error.message);
+            return;
+        }
+        failures += 1;
+        const delay = Math.min(POLL_INTERVAL_MS * 2 ** failures, MAX_RETRY_DELAY_MS);
+        const problem = loaded ? 'New messages could not be loaded.' : 'Messages could not be loaded.';
+        setStatus(`${problem} Trying again in ${delay / 1000} seconds.`);
+        schedule(delay);
+    } finally {
+        clearTimeout(timeout);
+        checking = false;
+    }
+}
+
+// Stops checking and sending, and says why
+function stop(reason) {
+    stopped = true;
+    clearTimeout(timer);
+    timer = null;
+    notice.remove();
+    setStatus(reason, true);
+    messageInput.disabled = true;
+    sendButton.disabled = true;
 }
 
 async function sendMessage() {
     const messageText = messageInput.value.trim();
 
-    if (messageText === '') {
+    // A second Enter or click while a message is on its way does not send it again
+    if (sending || stopped || messageText === '') {
         return;
     }
 
+    sending = true;
+    sendButton.disabled = true;
     try {
-        await api('/chat', 'POST', {
+        const result = await api('/chat', 'POST', {
             receiver_username: otherUsername,
             content: messageText
         });
-
-        showAlert('Message sent!', 'success');
+        // Text typed while the message was on its way stays in the input
+        if (messageInput.value.trim() === messageText) {
+            messageInput.value = '';
+        }
+        if (result && result.message) {
+            showMessages([result.message], true);
+        }
     } catch (err) {
-        showAlert(err.message, 'error');
-        return;
+        if (CONVERSATION_CLOSED.includes(err.status)) {
+            stop(err.message);
+        } else {
+            showAlert(err.status ? err.message : 'The message could not be sent. Check your connection and try again.', 'error');
+        }
+    } finally {
+        sending = false;
+        if (!stopped) {
+            sendButton.disabled = false;
+        }
     }
 
-    const bubble = createMessageBubble(messageText, formatTime(new Date()), true);
-    messageList.appendChild(bubble);
-
-    messageInput.value = '';
-    messageList.scrollTop = messageList.scrollHeight;
+    // A disabled button loses the focus, so typing goes on in the input
+    if (!stopped && (document.activeElement === sendButton || document.activeElement === document.body)) {
+        messageInput.focus();
+    }
 }
 
-if (sendButton) {
+if (!otherUsername) {
+    stop('Choose someone to chat with from your matches.');
+} else {
     sendButton.addEventListener('click', sendMessage);
-}
 
-if (messageInput) {
-    messageInput.addEventListener('keypress', async function (e) {
+    messageInput.addEventListener('keypress', function (e) {
         if (e.key === 'Enter') {
             e.preventDefault();
-            await sendMessage();
+            sendMessage();
         }
     });
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+            clearTimeout(timer);
+            timer = null;
+        } else {
+            checkNow();
+        }
+    });
+    window.addEventListener('online', checkNow);
+
+    check();
 }
