@@ -4,6 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,6 +34,29 @@ def test_api_routes_refuse_a_token_supabase_does_not_accept(api, method, path):
     response = api.request(method, path, json={}, headers={"Authorization": "Bearer forged"})
     assert response.status_code == 401
     assert response.json() == {"detail": "Not authenticated"}
+
+
+@pytest.mark.parametrize("answer", [
+    {"status_code": 503, "text": "Service Unavailable"},
+    {"status_code": 500, "json": {"code": 500, "msg": "Internal server error"}},
+    {"status_code": 500, "text": "Internal Server Error"},
+    {"status_code": 429, "json": {"code": 429, "error_code": "over_request_rate_limit",
+                                  "msg": "Request rate limit reached"}},
+    None,
+])
+def test_api_routes_say_when_supabase_auth_cannot_check_the_token(api, fake, monkeypatch, alice, answer):
+    # Supabase Auth is down, busy or cannot be reached, so a good token cannot
+    # be checked. The client can try again, and need not log in again.
+    def get_user(request):
+        if answer is None:
+            raise httpx.ConnectError("Connection refused", request=request)
+        return httpx.Response(**answer)
+
+    monkeypatch.setattr(fake, "_get_user", get_user)
+    for method, path in API_ROUTES:
+        response = api.request(method, path, json={}, headers=alice.headers)
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Sign-in could not be checked. Try again in a moment."}
 
 
 def test_config_shares_the_publishable_key_and_never_the_secret_key(api, settings):

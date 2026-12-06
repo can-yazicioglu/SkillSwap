@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import AfterValidator, BaseModel, field_validator
 from pydantic_core import PydanticCustomError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from supabase import AuthRetryableError
 
 from backend.database import supabase, get_profile, save_profile, get_next_swipe, record_swipe, get_matches, get_messages, save_message
 from backend.database import AlreadySwipedError, NoProfileError, NotFoundError
@@ -93,12 +94,30 @@ class MessageRequest(BaseModel):
         return content
 
 
+def supabase_auth_failed(error: Exception) -> bool:
+    """Whether Supabase Auth could not check a token because it was out of reach, failing or busy.
+
+    supabase-py raises AuthRetryableError when no answer came or a gateway
+    failed. For other answers its error is caused by the HTTP error, also when
+    the answer was not JSON, so the status is read from that.
+    """
+    if isinstance(error, AuthRetryableError):
+        return True
+    response = getattr(error.__cause__, "response", None)
+    status = getattr(response, "status_code", None)
+    return isinstance(status, int) and (status >= 500 or status == 429)
+
+
 async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
     token = credentials.credentials
     try:
         user = supabase.auth.get_user(token)
         return user
-    except Exception:
+    except Exception as error:
+        # When Supabase Auth cannot be reached, fails or is busy, the token may well
+        # be good, so the client is told to try again rather than to log in again
+        if supabase_auth_failed(error):
+            raise HTTPException(status_code=503, detail="Sign-in could not be checked. Try again in a moment.")
         raise HTTPException(status_code=401, detail="Not authenticated")
 
 
