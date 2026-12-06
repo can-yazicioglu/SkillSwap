@@ -1,4 +1,6 @@
 import os
+from datetime import datetime, timezone
+
 from dotenv import load_dotenv
 from postgrest.exceptions import APIError
 from supabase import create_client
@@ -86,8 +88,8 @@ def save_profile(user_id: str, bio: str, teach_skills: list, learn_skills: list)
 
 
 # Supabase answers a request with at most its max rows setting, 1,000 by default.
-# The ranking reads links in pages of this size and stops at a shorter page, so
-# that setting must not be lower than this.
+# The ranking and the chat read rows in pages of this size and stop at a shorter
+# page, so that setting must not be lower than this.
 PAGE_SIZE = 1000
 
 
@@ -224,34 +226,70 @@ def get_matches(user_id: str):
     return {"usernames": usernames}
 
 
-def get_messages(user_id: str, other_username: str):
+def sent_order(message: dict) -> tuple:
+    """Sort key that puts messages in the order ORDER BY sent_at, id gives in PostgreSQL.
+
+    Times are compared as moments, to the microsecond, so it does not matter
+    which UTC offset the database writes them with. -infinity comes first and
+    messages without a time come last. Times that Python cannot read come after
+    the others, as infinity does in PostgreSQL. Dates outside the years 1 to
+    9999 are among them, so those can come in another order than PostgreSQL's.
+    """
+    sent_at = message["sent_at"]
+    if sent_at is None:
+        return (3, None, message["id"])
+    if sent_at == "-infinity":
+        return (0, None, message["id"])
+    try:
+        moment = datetime.fromisoformat(sent_at)
+    except (TypeError, ValueError):
+        return (2, None, message["id"])
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return (1, moment, message["id"])
+
+
+def get_messages(user_id: str, other_username: str, after: int = 0):
+    """Returns the conversation between the user and the other user, or None if they have not matched.
+
+    Messages come in the order they were sent, and "you" is 1 on those the user
+    sent and 0 on the others. With after, only messages whose id is greater are
+    returned, so a page that shows the conversation can ask for new ones.
+    """
     other_id = find_profile("username", other_username)["id"]
 
     if not are_matched(user_id, other_id):
         return None
 
-    messages_data = supabase.table("messages")\
-    .select("*")\
-    .or_(f"and(sender_id.eq.{user_id},receiver_id.eq.{other_id}),and(sender_id.eq.{other_id},receiver_id.eq.{user_id})")\
-    .order("sent_at")\
-    .execute()
-
+    conversation = (f"and(sender_id.eq.{user_id},receiver_id.eq.{other_id}),"
+                    f"and(sender_id.eq.{other_id},receiver_id.eq.{user_id})")
     messages = []
-    for message in messages_data.data:
+    last_id = after
+    while True:
+        # Pages go by message id, so messages sent in the meantime cannot shift them
+        rows = supabase.table("messages").select("*").or_(conversation).gt("id", last_id)\
+            .order("id").limit(PAGE_SIZE).execute().data
+        messages.extend(rows)
+        if len(rows) < PAGE_SIZE:
+            break
+        last_id = rows[-1]["id"]
+
+    messages.sort(key=sent_order)
+    for message in messages:
         message["you"] = 1 if message["sender_id"] == user_id else 0
-        messages.append(message)
     return messages
 
 
 def save_message(sender_id: str, receiver_username: str, content: str):
+    """Saves a message and returns it as get_messages does, or None if the two have not matched."""
     receiver_id = find_profile("username", receiver_username)["id"]
 
     if not are_matched(sender_id, receiver_id):
-        return False
+        return None
 
-    supabase.table("messages").insert({
+    saved = supabase.table("messages").insert({
         "sender_id": sender_id,
         "receiver_id": receiver_id,
         "content": content
     }).execute()
-    return True
+    return {**saved.data[0], "you": 1}

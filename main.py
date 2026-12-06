@@ -7,7 +7,7 @@ from uuid import UUID
 
 from dotenv import load_dotenv
 
-from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi import FastAPI, Depends, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -51,6 +51,9 @@ Text = Annotated[str, AfterValidator(storable_text)]
 # Skill names are short labels. A much longer one would also break the unique
 # index on skills.name, since PostgreSQL cannot index an entry over 2,704 bytes.
 MAX_SKILL_LENGTH = 100
+
+# Message ids are PostgreSQL bigints. A larger number would make the query fail.
+MAX_MESSAGE_ID = 2**63 - 1
 
 
 class ProfileUpdate(BaseModel):
@@ -161,9 +164,10 @@ async def api_get_matches(user = Depends(get_current_user)):
 
 
 @app.get("/api/chat")
-async def api_get_messages(username: Text, user = Depends(get_current_user)):
+async def api_get_messages(username: Text, after: Annotated[int, Query(ge=0, le=MAX_MESSAGE_ID)] = 0,
+                           user = Depends(get_current_user)):
     try:
-        messages = get_messages(user.user.id, username)
+        messages = get_messages(user.user.id, username, after)
     except NotFoundError:
         raise HTTPException(status_code=404, detail="User not found") from None
     if messages is None:
@@ -174,16 +178,16 @@ async def api_get_messages(username: Text, user = Depends(get_current_user)):
 @app.post("/api/chat")
 async def api_save_messages(data: MessageRequest, user = Depends(get_current_user)):
     try:
-        sent = save_message(
+        message = save_message(
             sender_id=user.user.id,
             receiver_username=data.receiver_username,
             content=data.content
         )
     except NotFoundError:
         raise HTTPException(status_code=404, detail="User not found") from None
-    if not sent:
+    if message is None:
         raise HTTPException(status_code=403, detail="You can only message users you have matched with")
-    return { "success": True }
+    return { "success": True, "message": message }
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
