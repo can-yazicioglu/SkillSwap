@@ -108,7 +108,11 @@ def supabase_auth_failed(error: Exception) -> bool:
     return isinstance(status, int) and (status >= 500 or status == 429)
 
 
-async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+# The Supabase client blocks while it waits for an answer. So the API routes and
+# this check are plain functions, which FastAPI runs in a thread pool. As async
+# functions they would run on the event loop, and every other request, page and
+# file would wait while one of them waits for Supabase.
+def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
     token = credentials.credentials
     try:
         user = supabase.auth.get_user(token)
@@ -130,7 +134,7 @@ async def get_config():
 
 
 @app.get("/api/profile")
-async def api_get_profile(user = Depends(get_current_user)):
+def api_get_profile(user = Depends(get_current_user)):
     try:
         profile = get_profile(user.user.id)
     except NotFoundError:
@@ -139,7 +143,7 @@ async def api_get_profile(user = Depends(get_current_user)):
 
 
 @app.post("/api/profile")
-async def api_save_profile(data: ProfileUpdate, user = Depends(get_current_user)):
+def api_save_profile(data: ProfileUpdate, user = Depends(get_current_user)):
     try:
         save_profile(
             user_id=user.user.id,
@@ -153,12 +157,12 @@ async def api_save_profile(data: ProfileUpdate, user = Depends(get_current_user)
 
 
 @app.get("/api/swipe")
-async def api_get_next_swipe(user = Depends(get_current_user)):
+def api_get_next_swipe(user = Depends(get_current_user)):
     return get_next_swipe(user.user.id)
 
 
 @app.post("/api/swipe")
-async def api_record_swipe(data: SwipeRequest, user = Depends(get_current_user)):
+def api_record_swipe(data: SwipeRequest, user = Depends(get_current_user)):
     swiped_id = str(data.swiped_id)
     if swiped_id == user.user.id:
         raise HTTPException(status_code=400, detail="You cannot swipe on yourself")
@@ -178,13 +182,13 @@ async def api_record_swipe(data: SwipeRequest, user = Depends(get_current_user))
 
 
 @app.get("/api/matches")
-async def api_get_matches(user = Depends(get_current_user)):
+def api_get_matches(user = Depends(get_current_user)):
     return get_matches(user.user.id)
 
 
 @app.get("/api/chat")
-async def api_get_messages(username: Text, after: Annotated[int, Query(ge=0, le=MAX_MESSAGE_ID)] = 0,
-                           user = Depends(get_current_user)):
+def api_get_messages(username: Text, after: Annotated[int, Query(ge=0, le=MAX_MESSAGE_ID)] = 0,
+                     user = Depends(get_current_user)):
     try:
         messages = get_messages(user.user.id, username, after)
     except NotFoundError:
@@ -195,7 +199,7 @@ async def api_get_messages(username: Text, after: Annotated[int, Query(ge=0, le=
 
 
 @app.post("/api/chat")
-async def api_save_messages(data: MessageRequest, user = Depends(get_current_user)):
+def api_save_messages(data: MessageRequest, user = Depends(get_current_user)):
     try:
         message = save_message(
             sender_id=user.user.id,

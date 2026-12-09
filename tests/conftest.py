@@ -13,6 +13,7 @@ os.environ.update(TEST_SETTINGS)
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402
+from anyio.from_thread import start_blocking_portal  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from supabase import create_client  # noqa: E402
 from supabase.lib.client_options import SyncClientOptions  # noqa: E402
@@ -43,6 +44,25 @@ def settings():
 @pytest.fixture
 def api():
     return TestClient(main.app)
+
+
+@pytest.fixture
+def run_async():
+    """Runs scenario(client) with an async client for the app, so it can have several requests open at once.
+
+    It runs on an event loop in another thread, since the browser tests keep
+    Playwright's event loop running in this one.
+    """
+    def run(scenario):
+        async def with_client():
+            transport = httpx.ASGITransport(app=main.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                return await scenario(client)
+
+        with start_blocking_portal() as portal:
+            return portal.call(with_client)
+
+    return run
 
 
 @pytest.fixture

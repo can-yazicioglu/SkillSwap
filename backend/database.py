@@ -1,20 +1,37 @@
 import os
+import threading
 from datetime import datetime, timezone
 
+import httpx
 from dotenv import load_dotenv
 from postgrest.exceptions import APIError
 from supabase import create_client
+from supabase.lib.client_options import SyncClientOptions
 
 load_dotenv()
 
+# The API routes run in a thread pool and share this client. httpx's HTTP/2
+# connections are not safe to share between threads, so the client uses
+# HTTP/1.1, where each connection carries one request at a time. A request
+# gives up when connecting takes 5 seconds or the answer stalls for 10.
 supabase = create_client(
     os.getenv("SUPABASE_URL"),
-    os.getenv("SUPABASE_SECRET_KEY")
+    os.getenv("SUPABASE_SECRET_KEY"),
+    options=SyncClientOptions(
+        httpx_client=httpx.Client(timeout=httpx.Timeout(10.0, connect=5.0), follow_redirects=True)
+    ),
 )
 
 # PostgreSQL error codes that PostgREST passes on in its error responses
 UNIQUE_VIOLATION = "23505"
 FOREIGN_KEY_VIOLATION = "23503"
+
+# Saving a profile takes several requests, and the API routes run in a thread
+# pool. Two saves of one profile at once, as after a double click on Save, could
+# mix up their skill lists, so a save waits for an earlier save of the same
+# profile in this process. Profiles share these locks by the hash of their id,
+# which at most makes a save wait for another profile's save.
+PROFILE_SAVE_LOCKS = [threading.Lock() for _ in range(64)]
 
 
 class NotFoundError(LookupError):
@@ -55,36 +72,37 @@ def get_profile(user_id: str):
 
 
 def save_profile(user_id: str, bio: str, teach_skills: list, learn_skills: list):
-    updated = supabase.table("profiles").update({
-        "bio": bio
-    }).eq("id", user_id).execute()
-    # The update returns the rows it changed, so no rows means no profile
-    if not updated.data:
-        raise NoProfileError(user_id)
+    with PROFILE_SAVE_LOCKS[hash(user_id) % len(PROFILE_SAVE_LOCKS)]:
+        updated = supabase.table("profiles").update({
+            "bio": bio
+        }).eq("id", user_id).execute()
+        # The update returns the rows it changed, so no rows means no profile
+        if not updated.data:
+            raise NoProfileError(user_id)
 
-    supabase.table("user_skills").delete().eq("user_id", user_id).execute()
+        supabase.table("user_skills").delete().eq("user_id", user_id).execute()
 
-    for skill_name in teach_skills:
-        skill = supabase.table("skills").select("id").eq("name", skill_name).execute()
-        if not skill.data:
-            skill = supabase.table("skills").insert({"name": skill_name}).execute()
-        skill_id = skill.data[0]["id"]
-        supabase.table("user_skills").insert({
-            "user_id": user_id,
-            "skill_id": skill_id,
-            "type": "teach"
-        }).execute()
+        for skill_type, skill_names in (("teach", teach_skills), ("learn", learn_skills)):
+            for skill_name in skill_names:
+                supabase.table("user_skills").insert({
+                    "user_id": user_id,
+                    "skill_id": find_or_add_skill(skill_name),
+                    "type": skill_type
+                }).execute()
 
-    for skill_name in learn_skills:
-        skill = supabase.table("skills").select("id").eq("name", skill_name).execute()
-        if not skill.data:
-            skill = supabase.table("skills").insert({"name": skill_name}).execute()
-        skill_id = skill.data[0]["id"]
-        supabase.table("user_skills").insert({
-            "user_id": user_id,
-            "skill_id": skill_id,
-            "type": "learn"
-        }).execute()
+
+def find_or_add_skill(name: str) -> int:
+    """Returns the id of the skill with this name, and adds the skill if nobody has it yet."""
+    found = supabase.table("skills").select("id").eq("name", name).execute()
+    if found.data:
+        return found.data[0]["id"]
+    try:
+        return supabase.table("skills").insert({"name": name}).execute().data[0]["id"]
+    except APIError as error:
+        if error.code != UNIQUE_VIOLATION:
+            raise
+    # Someone else added it after the lookup
+    return supabase.table("skills").select("id").eq("name", name).execute().data[0]["id"]
 
 
 # Supabase answers a request with at most its max rows setting, 1,000 by default.

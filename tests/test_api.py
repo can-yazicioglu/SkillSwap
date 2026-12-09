@@ -1,11 +1,17 @@
-"""Authentication, configuration, pages and error responses."""
+"""Authentication, configuration, pages, error responses and requests served at the same time."""
+import asyncio
 import os
+import socket
+import ssl
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import httpx
 import pytest
+
+from test_messages import match
 
 ROOT = Path(__file__).resolve().parent.parent
 API_ROUTES = [("get", "/api/profile"), ("post", "/api/profile"), ("get", "/api/swipe"), ("post", "/api/swipe"),
@@ -57,6 +63,116 @@ def test_api_routes_say_when_supabase_auth_cannot_check_the_token(api, fake, mon
         response = api.request(method, path, json={}, headers=alice.headers)
         assert response.status_code == 503
         assert response.json() == {"detail": "Sign-in could not be checked. Try again in a moment."}
+
+
+def test_api_requests_wait_for_supabase_at_the_same_time(fake, run_async, alice):
+    # Each Supabase request is held until four of them wait together. That only
+    # happens when the API routes run in the thread pool. On the event loop the
+    # first request would wait alone and give up after five seconds.
+    together = threading.Barrier(4, timeout=5)
+    fake.before_answer = lambda request: together.wait()
+
+    async def four_profile_requests(client):
+        return await asyncio.gather(*(client.get("/api/profile", headers=alice.headers) for _ in range(4)))
+
+    responses = run_async(four_profile_requests)
+    assert [response.status_code for response in responses] == [200] * 4
+    assert {response.json()["username"] for response in responses} == {"alice"}
+
+
+@pytest.mark.parametrize("method, path", API_ROUTES)
+def test_pages_load_while_an_api_request_waits_for_the_database(api, fake, run_async, alice, bob, carol,
+                                                                method, path):
+    match(api, alice, bob)
+    bodies = {"/api/profile": {"bio": "Hello"}, "/api/swipe": {"swiped_id": carol.id, "direction": "like"},
+              "/api/chat": {"receiver_username": "bob", "content": "Hello"}}
+    body = bodies[path] if method == "post" else None
+    waiting = threading.Event()
+    go_on = threading.Event()
+
+    def hold_the_first_database_request(request):
+        if request.url.path.startswith("/rest/v1/") and not waiting.is_set():
+            waiting.set()
+            go_on.wait(5)
+
+    fake.before_answer = hold_the_first_database_request
+    finished = []
+
+    async def send(client, name, method, path, **options):
+        response = await client.request(method, path, **options)
+        finished.append(name)
+        return response
+
+    async def page_during_api_request(client):
+        api_request = asyncio.create_task(send(client, "api", method, path, json=body, headers=alice.headers))
+        assert await asyncio.to_thread(waiting.wait, 5)
+        page = await send(client, "page", "get", "/login")
+        go_on.set()
+        return page, await api_request
+
+    page, response = run_async(page_during_api_request)
+    assert finished == ["page", "api"]
+    assert page.status_code == 200
+    assert response.status_code == 200
+
+
+TWO_SUPABASE_REQUESTS = """
+from backend import database
+
+for request in (lambda: database.supabase.auth.get_user("some-token"),
+                lambda: database.supabase.table("skills").insert({"name": "Go"}).execute()):
+    try:
+        request()
+    except Exception as error:
+        print(type(error).__name__, error)
+"""
+
+
+def test_the_supabase_client_uses_http_1_1(tmp_path, settings):
+    # The API routes share the Supabase client between threads, and httpx's
+    # HTTP/2 connections are not safe for that. This TLS server offers HTTP/2,
+    # notes the protocol that each connection agrees on and hangs up.
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", cert],
+                   capture_output=True, timeout=60, check=True)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    tls.set_alpn_protocols(["h2", "http/1.1"])
+    protocols = []
+    done = threading.Event()
+
+    def note_protocols(listener):
+        while not done.is_set():
+            try:
+                connection, _ = listener.accept()
+            except TimeoutError:
+                continue
+            with connection:
+                connection.settimeout(10)
+                try:
+                    with tls.wrap_socket(connection, server_side=True) as secure:
+                        protocols.append(secure.selected_alpn_protocol())
+                except OSError as error:
+                    protocols.append(repr(error))
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(0.1)
+        server = threading.Thread(target=note_protocols, args=(listener,))
+        server.start()
+        environment = {**os.environ, **settings, "PYTHONPATH": str(ROOT), "SSL_CERT_FILE": str(cert),
+                       "SUPABASE_URL": f"https://127.0.0.1:{listener.getsockname()[1]}",
+                       # Straight to this server, also where a proxy is set
+                       "NO_PROXY": "*", "no_proxy": "*"}
+        try:
+            result = subprocess.run([sys.executable, "-c", TWO_SUPABASE_REQUESTS], cwd=tmp_path, env=environment,
+                                    capture_output=True, text=True, timeout=60, check=False)
+        finally:
+            done.set()
+            server.join()
+    assert result.returncode == 0, result.stderr
+    assert len(protocols) >= 2, result.stdout
+    assert set(protocols) == {"http/1.1"}, protocols
 
 
 def test_config_shares_the_publishable_key_and_never_the_secret_key(api, settings):

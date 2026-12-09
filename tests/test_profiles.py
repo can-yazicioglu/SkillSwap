@@ -1,5 +1,7 @@
 """Reading and saving your own profile and skill lists."""
+import asyncio
 import re
+import threading
 
 import pytest
 
@@ -47,6 +49,51 @@ def test_a_skill_is_stored_once_and_shared(api, fake, alice, bob):
     save(api, bob, teach_skills=["Spanish"], learn_skills=["Python"])
     assert sorted(row["name"] for row in fake.rows("skills")) == ["Python", "Spanish"]
     assert api.get("/api/profile", headers=bob.headers).json()["learn_skills"] == ["Python"]
+
+
+def test_a_new_skill_that_someone_adds_at_the_same_moment_is_shared(api, fake, alice):
+    # Two people add the same new skill at once. Both look it up and find
+    # nothing, so one of them finds the name taken when adding it.
+    def add_go_first(request):
+        if request.method == "POST" and request.url.path == "/rest/v1/skills" and not fake.rows("skills", name="Go"):
+            fake.insert("skills", {"name": "Go"})
+
+    fake.before_answer = add_go_first
+    assert save(api, alice, teach_skills=["Go"]).status_code == 200
+    assert api.get("/api/profile", headers=alice.headers).json()["teach_skills"] == ["Go"]
+    assert len(fake.rows("skills", name="Go")) == 1
+
+
+def test_two_saves_of_one_profile_run_one_after_the_other(api, fake, run_async, alice):
+    # A double click on Save sends the profile twice. A save that started while
+    # the other was halfway could mix up the two skill lists.
+    first_save_halfway = threading.Event()
+    go_on = threading.Event()
+
+    def hold_the_first_save(request):
+        if request.method == "DELETE" and not first_save_halfway.is_set():
+            first_save_halfway.set()
+            go_on.wait(5)
+
+    fake.before_answer = hold_the_first_save
+
+    async def two_saves(client):
+        first = asyncio.create_task(client.post("/api/profile", headers=alice.headers,
+                                                json={"bio": "first", "teach_skills": ["Go"]}))
+        assert await asyncio.to_thread(first_save_halfway.wait, 5)
+        second = asyncio.create_task(client.post("/api/profile", headers=alice.headers,
+                                                 json={"bio": "second", "teach_skills": ["Rust"]}))
+        # The second save may run for half a second while the first one is held
+        finished_early, _ = await asyncio.wait({second}, timeout=0.5)
+        go_on.set()
+        return await first, await second, bool(finished_early)
+
+    first, second, second_finished_early = run_async(two_saves)
+    assert (first.status_code, second.status_code) == (200, 200)
+    assert not second_finished_early
+    profile = api.get("/api/profile", headers=alice.headers).json()
+    assert (profile["bio"], profile["teach_skills"]) == ("second", ["Rust"])
+    assert len(fake.rows("user_skills", user_id=alice.id)) == 1
 
 
 def test_a_link_without_a_skill_is_left_out(api, fake, alice):

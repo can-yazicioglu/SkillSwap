@@ -11,14 +11,20 @@ order, limit, offset, the max rows setting, single-row responses, inserts,
 updates and deletes.
 The tables, defaults, constraints and the match trigger mirror schema.sql,
 and the errors use the codes and HTTP statuses that PostgREST returns.
+The app's API routes run in a thread pool, so requests can arrive at the same
+time. A lock lets one request or test helper call at a time use the tables.
+A test can set before_answer to a function that gets each request first,
+outside the lock, to hold it or to change the tables before the answer.
 tests/test_schema.py runs the real schema.sql on PostgreSQL. Filters, query
 parameters, select items and Prefer options that it does not implement raise
 UnsupportedRequest, so a test fails loudly when the app starts using them.
 """
 from __future__ import annotations
 
+import functools
 import json
 import re
+import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -130,6 +136,17 @@ class User:
         return {"Authorization": f"Bearer {self.token}"}
 
 
+def locked(method):
+    """Makes a FakeSupabase method hold the lock while it runs."""
+
+    @functools.wraps(method)
+    def run(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return run
+
+
 class FakeSupabase(httpx.BaseTransport):
     """Serves the Supabase auth and REST APIs from memory."""
 
@@ -142,9 +159,12 @@ class FakeSupabase(httpx.BaseTransport):
         self.users_by_token: dict[str, dict] = {}
         self._next_identity = {name: 1 for name in SCHEMA}
         self._clock = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        self._lock = threading.RLock()
+        self.before_answer = None
 
     # ----- test helpers -------------------------------------------------
 
+    @locked
     def add_user(self, email: str, username: str | None = None, with_profile: bool = True) -> User:
         """Signs a user up, as Supabase Auth plus the handle_new_user trigger would.
 
@@ -168,10 +188,12 @@ class FakeSupabase(httpx.BaseTransport):
         }
         return User(id=user_id, email=email, username=profile_name, token=token)
 
+    @locked
     def insert(self, table: str, row: dict) -> dict:
         """Inserts a row directly, with the same checks and triggers as the REST API."""
         return self._insert(table, row)
 
+    @locked
     def update(self, table: str, changes: dict, **equal_to) -> None:
         """Changes the matching rows directly, with the same checks as the REST API."""
         rows = [row for row in self.tables[table] if all(row[name] == value for name, value in equal_to.items())]
@@ -180,10 +202,12 @@ class FakeSupabase(httpx.BaseTransport):
         except PostgrestError as error:
             raise AssertionError(f"{error.code}: {error.message}") from error
 
+    @locked
     def pass_time(self, seconds: float) -> None:
         """Moves the database's clock on, as if that many seconds passed before the next write."""
         self._clock += timedelta(seconds=seconds)
 
+    @locked
     def rows(self, table: str, **equal_to) -> list[dict]:
         """Returns copies of the rows whose columns equal the given values."""
         return [dict(row) for row in self.tables[table]
@@ -192,6 +216,12 @@ class FakeSupabase(httpx.BaseTransport):
     # ----- HTTP ---------------------------------------------------------
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if self.before_answer is not None:
+            self.before_answer(request)
+        return self._answer(request)
+
+    @locked
+    def _answer(self, request: httpx.Request) -> httpx.Response:
         try:
             if request.url.path == "/auth/v1/user" and request.method == "GET":
                 return self._get_user(request)
