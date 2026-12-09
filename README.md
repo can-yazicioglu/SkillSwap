@@ -40,6 +40,9 @@ Someone who plays guitar but wants to learn Python, and someone who codes but wa
 **Under the hood**
 
 - A FastAPI REST API where every `/api` route is guarded by a dependency that validates the caller's Supabase JWT via `HTTPBearer`, and answers 503 rather than 401 when Supabase Auth is down, busy or out of reach
+- The `/api` routes run in FastAPI's thread pool, since the Supabase client blocks while it waits for an answer. A slow answer then holds up only its own request. The pool's 40 threads also serve pages and files, so when 40 requests wait for Supabase at once, the next ones wait for a free thread
+- The threads share one Supabase client that uses HTTP/1.1, since httpx's HTTP/2 connections are not safe to share between threads. A Supabase request gives up when connecting takes 5 seconds or the answer stalls for 10 seconds
+- Writes stay correct when they overlap: saves of one profile run one after the other in each server process, two people can add the same new skill at once, and two likes saved at the same moment still make a match
 - Request bodies are validated with Pydantic models, and malformed input, unknown users, missing profiles and repeated swipes get a clear 4xx error instead of a server error
 - `GET /api/chat` reads a conversation in pages, so it returns all of it even past the 1,000 rows that Supabase returns for one request by default, and with an `after` message id it returns only the messages with a greater id. `POST /api/chat` returns the saved message
 - Supabase (PostgreSQL) backing auth, profiles, skills, swipes, matches and messages
@@ -129,10 +132,10 @@ python -m playwright install chromium
 python -m pytest
 ```
 
-- `tests/test_matching.py`, `tests/test_messages.py` and `tests/test_profiles.py` cover the swipe queue and its skill ranking, mutual matches, chat access, long conversations, new messages and profiles through the API
-- `tests/test_api.py` covers authentication, also while Supabase Auth is down, the pages, the 404 page and what `/config` shares
+- `tests/test_matching.py`, `tests/test_messages.py` and `tests/test_profiles.py` cover the swipe queue and its skill ranking, mutual matches, chat access, long conversations, new messages and profiles through the API, also when two saves of one profile overlap
+- `tests/test_api.py` covers authentication, also while Supabase Auth is down, the pages, the 404 page, what `/config` shares, that a request waiting for Supabase holds up no other request or page, and that the Supabase client uses HTTP/1.1, against a local TLS server with a throwaway certificate from the `openssl` command
 - `tests/test_browser.py` drives the pages in Chromium: the swipe buttons, the skill fit on the swipe card, the match popup, chat with new messages arriving, retries and hidden tabs, the signup and login forms, error messages and safe display of user content
-- `tests/test_schema.py` loads `schema.sql` into PostgreSQL and checks the signup and match triggers, constraints, cascading deletes, row level security and that a database superuser can run the script twice
+- `tests/test_schema.py` loads `schema.sql` into PostgreSQL and checks the signup and match triggers, also with two likes saved at the same moment, constraints, cascading deletes, row level security and that a database superuser can run the script twice
 
 The schema test needs `psql` and a PostgreSQL server where it may create a throwaway database. It is skipped unless `SKILLSWAP_TEST_POSTGRES=1` is set, with the standard `PG*` variables pointing at the server:
 

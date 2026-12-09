@@ -20,9 +20,13 @@
 - Screen readers read new chat messages as they arrive, and the chat's back link, message field and heading have names. After a click on Send the focus goes back to the message field.
 - Sending a message no longer shows a "Message sent!" toast, since the message appears in the conversation at once, with the time the server saved it.
 - When Supabase Auth is down, busy or cannot be reached, `/api` routes answer 503 with "Sign-in could not be checked. Try again in a moment." instead of 401 "Not authenticated", since the token may well be good. Tokens that Supabase Auth refuses still get 401.
+- The server talks to Supabase over HTTP/1.1 instead of HTTP/2, since the `/api` routes now share one Supabase client between threads and httpx's HTTP/2 connections are not safe for that. A Supabase request gives up when connecting takes 5 seconds or the answer stalls for 10 seconds. Before, Supabase Auth requests gave up after 5 seconds and database requests could wait 2 minutes. `requirements.txt` now also pins httpx, which the app uses directly.
 
 ### Fixed
 
+- Every `/api` route waited for Supabase on the server's event loop, so while one request waited for an answer, every other request, page and file waited too. The routes now run in FastAPI's thread pool. In a local test where 20 clients checked a chat back to back and Supabase took 50 ms per request, the server answered about 77 chat checks a second instead of 4.8, and the login page loaded in a median of 9 ms instead of about 14 seconds. In Chromium the chat page showed its messages after about half a second instead of two minutes. As before, two saves of one profile in the same server process run one after the other and cannot mix up the skill lists.
+- Two people who liked each other at the same moment could end up without a match, since each like looked for the other before the other was saved. The match trigger now makes the second like wait for the first. To fix an existing project, run the `create or replace function public.handle_new_swipe()` statement from `schema.sql` in the SQL editor.
+- When two people added the same new skill at the same moment, one of their profile saves failed with a server error. It now uses the skill that the other save added.
 - A conversation with more than 1,000 messages never showed its newest ones, since Supabase returns at most 1,000 rows for one request by default. The API now reads a conversation in pages.
 - A quick double Enter or double click on Send sent a message twice.
 - When a session had expired and could not be renewed because Supabase Auth was out of reach, for example while offline, the next API request sent the user to the login page. It now fails like any request without a connection, and a later try can renew the session.
