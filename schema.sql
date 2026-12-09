@@ -83,18 +83,28 @@ language plpgsql
 security definer set search_path = public
 as $$
 begin
-    if new.direction = 'like' and exists (
-        select 1 from public.swipes
-        where swiper_id = new.swiped_id
-          and swiped_id = new.swiper_id
-          and direction = 'like'
-    ) then
-        insert into public.matches (user1_id, user2_id)
-        values (
-            least(new.swiper_id, new.swiped_id),
-            greatest(new.swiper_id, new.swiped_id)
-        )
-        on conflict do nothing;
+    if new.direction = 'like' then
+        -- Two likes saved at the same moment cannot see each other until both
+        -- commit, so neither would make the match. This lock on the pair makes
+        -- the second like wait until the first commits. Under READ COMMITTED,
+        -- the default in PostgreSQL and Supabase, the check below then sees
+        -- the first like.
+        perform pg_advisory_xact_lock(hashtextextended(
+            'skillswap match ' || least(new.swiper_id, new.swiped_id)::text
+            || ' ' || greatest(new.swiper_id, new.swiped_id)::text, 0));
+        if exists (
+            select 1 from public.swipes
+            where swiper_id = new.swiped_id
+              and swiped_id = new.swiper_id
+              and direction = 'like'
+        ) then
+            insert into public.matches (user1_id, user2_id)
+            values (
+                least(new.swiper_id, new.swiped_id),
+                greatest(new.swiper_id, new.swiped_id)
+            )
+            on conflict do nothing;
+        end if;
     end if;
     return new;
 end;
