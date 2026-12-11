@@ -20,6 +20,22 @@ def set_skills(api, user, teach=(), learn=()):
     assert response.status_code == 200
 
 
+def add_people(fake, count, name="user"):
+    """Adds count profiles straight to the database and returns their ids in id order.
+
+    Their usernames are name followed by their place in that order, from 0.
+    """
+    ids = sorted(str(uuid.uuid4()) for _ in range(count))
+    for number, user_id in enumerate(ids):
+        fake.insert("profiles", {"id": user_id, "username": f"{name}{number}"})
+    return ids
+
+
+def add_swipes(fake, user, other_ids, direction="pass"):
+    for other_id in other_ids:
+        fake.insert("swipes", {"swiper_id": user.id, "swiped_id": other_id, "direction": direction})
+
+
 def queue_order(api, user):
     """Passes on every card in the queue and returns the usernames in the order they came."""
     order = []
@@ -43,7 +59,7 @@ def test_queue_skips_yourself_and_everyone_already_swiped(api, alice, bob, carol
 def test_queue_ignores_swipes_saved_without_a_user(api, fake, alice, bob, carol):
     # Earlier versions of the API saved one of these when a swipe had no user id
     fake.insert("swipes", {"swiper_id": alice.id, "swiped_id": None, "direction": "like"})
-    assert next_card(api, alice)["id"] == bob.id
+    assert next_card(api, alice)["id"] == min(bob.id, carol.id)
     # Once alice has skills the ranking runs too, with the same list of people to leave out
     set_skills(api, alice, learn=["Python"])
     set_skills(api, carol, teach=["Python"])
@@ -128,6 +144,74 @@ def test_ranking_reads_every_page_of_skill_links(api, fake, alice, monkeypatch):
     assert next_card(api, alice)["username"] == "zed"
 
 
+def test_queue_works_after_hundreds_of_swipes(api, fake, alice):
+    # Supabase fails a request with more than 16 KB in its URL and headers. The
+    # queue once sent the id of everyone already swiped on in its requests, so
+    # from about 400 swipes on the next card could not be loaded.
+    set_skills(api, alice, learn=["Python"])
+    [python] = fake.rows("skills", name="Python")
+    teachers = add_people(fake, 500, "teacher")
+    for teacher in teachers:
+        fake.insert("user_skills", {"user_id": teacher, "skill_id": python["id"], "type": "teach"})
+    others = add_people(fake, 500, "other")
+    add_swipes(fake, alice, teachers[:-1] + others[:-1])
+
+    card = next_card(api, alice)
+    assert (card["id"], card["can_teach_you"]) == (teachers[-1], ["Python"])
+    assert swipe(api, alice, card["id"], "like").status_code == 200
+    assert next_card(api, alice)["id"] == others[-1]
+    assert swipe(api, alice, others[-1], "pass").status_code == 200
+    assert next_card(api, alice) is None
+
+
+def test_queue_never_shows_anyone_twice_after_more_swipes_than_one_read_returns(api, fake, alice, monkeypatch):
+    # Supabase returns at most max rows per request, here two. The queue once read
+    # only that many swipes, so it showed people again and every swipe on them
+    # failed as a repeat.
+    fake.max_rows = 2
+    monkeypatch.setattr(database, "PAGE_SIZE", 2)
+    set_skills(api, alice, learn=["Python"])
+    teachers = add_people(fake, 6, "teacher")
+    for teacher in teachers:
+        database.save_profile(teacher, "", teach_skills=["Python"], learn_skills=[])
+    others = add_people(fake, 6, "other")
+    add_swipes(fake, alice, teachers[:-1] + others[:-1])
+
+    assert next_card(api, alice)["id"] == teachers[-1]
+    assert swipe(api, alice, teachers[-1], "pass").status_code == 200
+    assert next_card(api, alice)["id"] == others[-1]
+    assert swipe(api, alice, others[-1], "pass").status_code == 200
+    assert next_card(api, alice) is None
+
+
+def test_people_whose_skills_do_not_fit_come_in_id_order(api, fake, alice, monkeypatch):
+    # In pages of two, so the queue also reads past the first page of profiles
+    fake.max_rows = 2
+    monkeypatch.setattr(database, "PAGE_SIZE", 2)
+    set_skills(api, alice, learn=["Python"])
+    # Saved with falling ids, so id order is the reverse of the order they were added
+    ids = [str(uuid.UUID(int=number)) for number in range(5, 0, -1)]
+    for number, user_id in enumerate(ids):
+        fake.insert("profiles", {"id": user_id, "username": f"user{number}"})
+    assert queue_order(api, alice) == ["user4", "user3", "user2", "user1", "user0"]
+
+
+def test_queue_reads_only_as_many_profiles_as_it_may_need(api, fake, alice):
+    people = add_people(fake, 10)
+    add_swipes(fake, alice, people[:3])
+    limits = []
+
+    def record_profile_reads(request):
+        if request.url.path == "/rest/v1/profiles" and request.url.params.get("select") == "id":
+            limits.append(request.url.params.get("limit"))
+
+    fake.before_answer = record_profile_reads
+    # Four profiles are left out, alice's and the three she swiped on, so any
+    # five profiles hold one to show
+    assert next_card(api, alice)["id"] == people[3]
+    assert limits == ["5"]
+
+
 def test_card_says_which_skills_fit_yours(api, alice, bob):
     set_skills(api, alice, teach=["Guitar", "Cooking"], learn=["Python", "Go"])
     set_skills(api, bob, teach=["Go", "Rust", "Python"], learn=["Cooking", "Piano"])
@@ -175,15 +259,17 @@ def test_skill_links_saved_by_older_versions_do_not_break_the_queue(api, fake, a
 
 
 def test_blank_skill_names_from_older_versions_never_fit(api, fake, alice, bob, carol):
-    # Older versions of the API saved blank skill names
+    # Older versions of the API saved blank skill names. People with no fitting
+    # skill come in id order, so a fit would put the second one first.
+    first, second = sorted([bob, carol], key=lambda user: user.id)
     blank = fake.insert("skills", {"name": " "})
     fake.insert("user_skills", {"user_id": alice.id, "skill_id": blank["id"], "type": "teach"})
-    fake.insert("user_skills", {"user_id": carol.id, "skill_id": blank["id"], "type": "learn"})
+    fake.insert("user_skills", {"user_id": second.id, "skill_id": blank["id"], "type": "learn"})
     card = next_card(api, alice)
-    assert (card["username"], card["can_teach_you"], card["wants_to_learn_from_you"]) == ("bob", [], [])
-    assert swipe(api, alice, bob.id, "pass").status_code == 200
+    assert (card["username"], card["can_teach_you"], card["wants_to_learn_from_you"]) == (first.username, [], [])
+    assert swipe(api, alice, first.id, "pass").status_code == 200
     card = next_card(api, alice)
-    assert (card["username"], card["learn_skills"], card["wants_to_learn_from_you"]) == ("carol", [" "], [])
+    assert (card["username"], card["learn_skills"], card["wants_to_learn_from_you"]) == (second.username, [" "], [])
 
 
 def test_card_says_when_liking_back_makes_a_match(api, fake, alice, bob, carol):
@@ -226,6 +312,40 @@ def test_matches_list_every_partner(api, alice, bob, carol):
     usernames = api.get("/api/matches", headers=alice.headers).json()["usernames"]
     assert sorted(usernames) == ["bob", "carol"]
     assert api.get("/api/matches", headers=bob.headers).json() == {"usernames": ["alice"]}
+
+
+def test_matches_list_hundreds_of_partners_newest_first(api, fake, alice):
+    # The list once sent every partner's id in one request, which Supabase fails
+    # when its URL and headers hold more than 16 KB, from about 400 matches on
+    partners = add_people(fake, 450)
+    for partner in partners:
+        add_swipes(fake, alice, [partner], "like")
+        fake.insert("swipes", {"swiper_id": partner, "swiped_id": alice.id, "direction": "like"})
+    usernames = api.get("/api/matches", headers=alice.headers).json()["usernames"]
+    assert usernames == [f"user{number}" for number in range(449, -1, -1)]
+
+
+def test_matches_list_reads_every_page_of_matches(api, fake, alice, monkeypatch):
+    # Supabase returns at most max rows per request, here two
+    fake.max_rows = 2
+    monkeypatch.setattr(database, "PAGE_SIZE", 2)
+    partners = add_people(fake, 5)
+    for partner in reversed(partners):
+        fake.insert("matches", {"user1_id": min(alice.id, partner), "user2_id": max(alice.id, partner)})
+    usernames = api.get("/api/matches", headers=alice.headers).json()["usernames"]
+    assert usernames == ["user0", "user1", "user2", "user3", "user4"]
+
+
+def test_matches_saved_by_older_versions_do_not_break_the_list(api, fake, alice, bob, carol):
+    # The schema allows a match without a partner and the same pair stored both
+    # ways. Older versions made a self-match when someone liked their own profile.
+    fake.insert("matches", {"user1_id": alice.id, "user2_id": None})
+    fake.insert("matches", {"user1_id": alice.id, "user2_id": bob.id})
+    fake.insert("matches", {"user1_id": bob.id, "user2_id": alice.id})
+    fake.insert("matches", {"user1_id": None, "user2_id": alice.id})
+    fake.insert("matches", {"user1_id": alice.id, "user2_id": alice.id})
+    assert api.get("/api/matches", headers=alice.headers).json() == {"usernames": ["bob"]}
+    assert api.get("/api/matches", headers=carol.headers).json() is None
 
 
 def test_swipe_needs_a_user_id_and_a_known_direction(api, fake, alice, bob):

@@ -188,14 +188,16 @@ def test_keep_swiping_closes_the_match_popup_without_another_swipe(fake, open_pa
 
 
 def test_a_double_click_saves_one_swipe(fake, open_page, alice, bob, carol):
+    # Without skills that fit, the queue goes in id order
+    first, second = sorted([bob, carol], key=lambda user: user.id)
     page = open_page(alice, "/swipe")
-    expect(page.locator("#profile-name")).to_have_text("bob")
+    expect(page.locator("#profile-name")).to_have_text(first.username)
     page.dblclick("#btn-like")
-    expect(page.locator("#profile-name")).to_have_text("carol")
+    expect(page.locator("#profile-name")).to_have_text(second.username)
     page.wait_for_timeout(1000)
-    assert [row["swiped_id"] for row in fake.rows("swipes", swiper_id=alice.id)] == [bob.id]
+    assert [row["swiped_id"] for row in fake.rows("swipes", swiper_id=alice.id)] == [first.id]
     assert error_alerts(page) == []
-    expect(page.locator("#profile-name")).to_have_text("carol")
+    expect(page.locator("#profile-name")).to_have_text(second.username)
 
 
 def test_the_match_popup_waits_until_the_like_is_saved(fake, open_page, alice, bob):

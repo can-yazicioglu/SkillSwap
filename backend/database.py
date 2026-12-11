@@ -106,35 +106,54 @@ def find_or_add_skill(name: str) -> int:
 
 
 # Supabase answers a request with at most its max rows setting, 1,000 by default.
-# The ranking and the chat read rows in pages of this size and stop at a shorter
-# page, so that setting must not be lower than this.
+# Lists that can grow past that are read in pages of this size, and a shorter
+# page ends them, so that setting must not be lower than this.
 PAGE_SIZE = 1000
 
+# Supabase fails a request that has more than 16 KB in its URL and headers with
+# a 520 error. A list of ids in a filter goes into the URL, at 39 bytes per user
+# id, so lists that grow with use, such as everyone a user has swiped on, are
+# never sent whole. 200 user ids take about 8 KB.
+IDS_PER_REQUEST = 200
 
-def people_linked_to(skill_ids: list, kind: str, excluded_ids: list) -> dict:
+
+def rows_in_pages(query, after=None, size=None):
+    """Yields every row that query() selects, in id order, reading size rows (PAGE_SIZE by default) at a time.
+
+    query must build a new query each time it is called. Pages go by id, so rows
+    saved in the meantime cannot shift them. With after, only rows with a
+    greater id are read.
+    """
+    size = size or PAGE_SIZE
+    while True:
+        page = query() if after is None else query().gt("id", after)
+        rows = page.order("id").limit(size).execute().data
+        yield from rows
+        if len(rows) < size:
+            return
+        after = rows[-1]["id"]
+
+
+def people_linked_to(skill_ids: list, kind: str, excluded_ids: set) -> dict:
     """Maps each person who teaches or learns (kind) any of these skills to the ones they do.
 
-    People in excluded_ids are left out, and so are links without a user, since
-    a null is never "not in" a list.
+    People in excluded_ids and links without a user are left out.
     """
     people = {}
     if not skill_ids:
         return people
-    last_id = 0
-    while True:
-        # Pages go by link id, so links saved in the meantime cannot shift them
-        rows = supabase.table("user_skills").select("id,user_id,skill_id").eq("type", kind)\
-            .in_("skill_id", skill_ids).not_.in_("user_id", excluded_ids).gt("id", last_id)\
-            .order("id").limit(PAGE_SIZE).execute().data
-        for row in rows:
-            # A set, since older versions of the API could link a skill to a user twice
-            people.setdefault(row["user_id"], set()).add(row["skill_id"])
-        if len(rows) < PAGE_SIZE:
-            return people
-        last_id = rows[-1]["id"]
+    links = rows_in_pages(lambda: supabase.table("user_skills").select("id,user_id,skill_id").eq("type", kind)
+                          .in_("skill_id", skill_ids))
+    for row in links:
+        # Left out here rather than in the query, whose URL cannot hold a long list
+        if row["user_id"] is None or row["user_id"] in excluded_ids:
+            continue
+        # A set, since older versions of the API could link a skill to a user twice
+        people.setdefault(row["user_id"], set()).add(row["skill_id"])
+    return people
 
 
-def best_skill_fit(skill_rows: list, excluded_ids: list):
+def best_skill_fit(skill_rows: list, excluded_ids: set):
     """Returns the id of the person whose skills fit best with these skill rows, or None.
 
     skill_rows are the user_skills rows that link one user to a skill. A two-way
@@ -163,26 +182,40 @@ def skills_in_common(theirs: list, mine: set) -> list:
     return list(dict.fromkeys(name for name in theirs if name in mine))
 
 
+def swiped_ids(user_id: str) -> set:
+    """Returns the ids of everyone the user has swiped on."""
+    swipes = rows_in_pages(lambda: supabase.table("swipes").select("id,swiped_id").eq("swiper_id", user_id))
+    # Earlier versions of the API saved a swipe without a user when the id was missing
+    return {row["swiped_id"] for row in swipes if row["swiped_id"] is not None}
+
+
+def first_profile_not_in(excluded_ids: set):
+    """Returns the smallest profile id that is not in excluded_ids, or None if there is none."""
+    # Any len(excluded_ids) + 1 profiles hold one that is not left out, so one
+    # page of that size is enough when it is not larger than PAGE_SIZE
+    size = min(PAGE_SIZE, len(excluded_ids) + 1)
+    for row in rows_in_pages(lambda: supabase.table("profiles").select("id"), size=size):
+        if row["id"] not in excluded_ids:
+            return row["id"]
+    return None
+
+
 def get_next_swipe(user_id: str):
-    swiped = supabase.table("swipes").select("swiped_id").eq("swiper_id", user_id).execute()
-    # Earlier versions of the API saved a swipe without a user when the id was
-    # missing. A null in this list would make the queries below fail.
-    swiped_ids = [s["swiped_id"] for s in swiped.data if s["swiped_id"] is not None]
-    swiped_ids.append(user_id)
+    # The user and everyone they have swiped on. They are left out of the rows
+    # that the queries return, since a list of them would not fit in a URL.
+    excluded_ids = swiped_ids(user_id) | {user_id}
 
     my_links = supabase.table("user_skills").select("skill_id,type,skills(name)").eq("user_id", user_id)\
         .execute().data
     # A link without a skill, which the schema allows, or to a blank name, which
     # older versions saved, never fits
     my_skills = [row for row in my_links if row["skills"] is not None and row["skills"]["name"].strip()]
-    # People whose skills fit come first. After them, everyone else in the
-    # order the database returns them.
-    new_id = best_skill_fit(my_skills, swiped_ids)
+    # People whose skills fit come first. After them, everyone else in id order.
+    new_id = best_skill_fit(my_skills, excluded_ids)
     if new_id is None:
-        new_id_data = supabase.table("profiles").select("id").not_.in_("id", swiped_ids).limit(1).execute()
-        if not new_id_data.data:
-            return None
-        new_id = new_id_data.data[0]["id"]
+        new_id = first_profile_not_in(excluded_ids)
+    if new_id is None:
+        return None
 
     match_data = supabase.table("swipes").select("*").eq("swiper_id", new_id).eq("swiped_id", user_id)\
         .eq("direction", "like").execute()
@@ -228,20 +261,26 @@ def are_matched(user_a: str, user_b: str) -> bool:
 
 
 def get_matches(user_id: str):
-    match_data = supabase.table("matches").select("*").or_(f"user1_id.eq.{user_id},user2_id.eq.{user_id}").execute().data
-    if not match_data:
+    """Returns the usernames of everyone the user has matched with, newest match first, or None if there are none."""
+    either = f"user1_id.eq.{user_id},user2_id.eq.{user_id}"
+    matches = rows_in_pages(lambda: supabase.table("matches").select("id,user1_id,user2_id").or_(either))
+    partners = [row["user2_id"] if row["user1_id"] == user_id else row["user1_id"] for row in matches]
+    # Each partner once, from the newest match. A match without a partner, which
+    # the schema allows, is left out. So is a self-match, which older versions
+    # made when someone liked their own profile.
+    partners = list(dict.fromkeys(partner for partner in reversed(partners)
+                                  if partner is not None and partner != user_id))
+    if not partners:
         return None
 
-    match_ids = []
-    for row in match_data:
-        if row["user1_id"] == user_id:
-            match_ids.append(row["user2_id"])
-        else:
-            match_ids.append(row["user1_id"])
-
-    profiles = supabase.table("profiles").select("*").in_("id", match_ids).execute()
-    usernames = [s["username"] for s in profiles.data]
-    return {"usernames": usernames}
+    usernames = {}
+    # In batches, since the URL of one request cannot hold a long list of ids
+    batch_size = min(IDS_PER_REQUEST, PAGE_SIZE)
+    for start in range(0, len(partners), batch_size):
+        batch = partners[start:start + batch_size]
+        rows = supabase.table("profiles").select("id,username").in_("id", batch).execute().data
+        usernames.update((row["id"], row["username"]) for row in rows)
+    return {"usernames": [usernames[partner] for partner in partners if partner in usernames]}
 
 
 def sent_order(message: dict) -> tuple:
@@ -281,17 +320,7 @@ def get_messages(user_id: str, other_username: str, after: int = 0):
 
     conversation = (f"and(sender_id.eq.{user_id},receiver_id.eq.{other_id}),"
                     f"and(sender_id.eq.{other_id},receiver_id.eq.{user_id})")
-    messages = []
-    last_id = after
-    while True:
-        # Pages go by message id, so messages sent in the meantime cannot shift them
-        rows = supabase.table("messages").select("*").or_(conversation).gt("id", last_id)\
-            .order("id").limit(PAGE_SIZE).execute().data
-        messages.extend(rows)
-        if len(rows) < PAGE_SIZE:
-            break
-        last_id = rows[-1]["id"]
-
+    messages = list(rows_in_pages(lambda: supabase.table("messages").select("*").or_(conversation), after=after))
     messages.sort(key=sent_order)
     for message in messages:
         message["you"] = 1 if message["sender_id"] == user_id else 0

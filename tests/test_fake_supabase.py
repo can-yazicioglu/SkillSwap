@@ -10,7 +10,7 @@ from supabase import create_client
 from supabase.lib.client_options import SyncClientOptions
 
 import backend.database as database
-from fake_supabase import UnsupportedRequest
+from fake_supabase import UnsupportedRequest, request_head_size
 
 
 @pytest.fixture
@@ -117,6 +117,24 @@ def test_requests_without_the_secret_key_are_refused(fake, settings):
         public = create_client(settings["SUPABASE_URL"], settings["SUPABASE_PUBLISHABLE_KEY"],
                                options=SyncClientOptions(httpx_client=http))
         assert error_code(lambda: public.table("profiles").select("*").execute()) == "42501"
+
+
+def test_requests_over_16_kb_fail_like_on_supabase(fake, settings, alice):
+    # Supabase's gateway fails a request with more than 16 KB in its URL and headers
+    key = settings["SUPABASE_SECRET_KEY"]
+    with httpx.Client(transport=fake, base_url=settings["SUPABASE_URL"]) as http:
+        def request(filler):
+            return http.build_request("GET", "/rest/v1/profiles",
+                                      params={"select": "username", "username": "neq." + "x" * filler},
+                                      headers={"apikey": key, "Authorization": f"Bearer {key}"})
+
+        room = 16 * 1024 - request_head_size(request(0))
+        assert request_head_size(request(room)) == 16 * 1024
+        assert http.send(request(room)).json() == [{"username": "alice"}]
+        too_long = http.send(request(room + 1))
+        assert (too_long.status_code, too_long.text) == (520, "error code: 520")
+        fake.max_request_head = None
+        assert http.send(request(room + 1)).json() == [{"username": "alice"}]
 
 
 UNSUPPORTED = {

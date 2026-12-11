@@ -11,6 +11,8 @@ order, limit, offset, the max rows setting, single-row responses, inserts,
 updates and deletes.
 The tables, defaults, constraints and the match trigger mirror schema.sql,
 and the errors use the codes and HTTP statuses that PostgREST returns.
+Like Supabase's gateway, it fails a request whose URL and headers hold more
+than 16 KB with a 520 error.
 The app's API routes run in a thread pool, so requests can arrive at the same
 time. A lock lets one request or test helper call at a time use the tables.
 A test can set before_answer to a function that gets each request first,
@@ -155,6 +157,10 @@ class FakeSupabase(httpx.BaseTransport):
         # Like PostgREST's db-max-rows, which Supabase sets to 1,000: no read
         # returns more rows than this. None means no limit, PostgREST's default.
         self.max_rows: int | None = None
+        # Supabase's gateway answers a request with more than 16 KB in its URL
+        # and headers with a 520 error, before PostgREST sees it. Long "in"
+        # filters are the usual cause. None means no limit.
+        self.max_request_head: int | None = 16 * 1024
         self.tables: dict[str, list[dict]] = {name: [] for name in SCHEMA}
         self.users_by_token: dict[str, dict] = {}
         self._next_identity = {name: 1 for name in SCHEMA}
@@ -218,6 +224,8 @@ class FakeSupabase(httpx.BaseTransport):
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         if self.before_answer is not None:
             self.before_answer(request)
+        if self.max_request_head is not None and request_head_size(request) > self.max_request_head:
+            return httpx.Response(520, text="error code: 520")
         return self._answer(request)
 
     @locked
@@ -525,6 +533,11 @@ class FakeSupabase(httpx.BaseTransport):
     def _now(self) -> str:
         self._clock += timedelta(seconds=1)
         return self._clock.isoformat()
+
+
+def request_head_size(request: httpx.Request) -> int:
+    """Bytes in the request's URL path and query and in its header names and values."""
+    return len(request.url.raw_path) + sum(len(name) + len(value) for name, value in request.headers.raw)
 
 
 def _to_type(column_type: str, value):
