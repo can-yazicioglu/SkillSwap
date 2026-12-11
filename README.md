@@ -26,13 +26,13 @@ Someone who plays guitar but wants to learn Python, and someone who codes but wa
 - One profile card at a time, with like and pass buttons and directional swipe animations
 - The queue ranks people by how well their skills fit yours. Two-way swaps come first: people who teach a skill you want to learn and want to learn a skill you teach. Then come people with more fitting skills, counting both what they can teach you and what they want to learn from you, and for equal counts whoever can teach you more. Everyone else follows. Skills match when their names are exactly the same
 - Each card says what the person can teach you and what they want to learn from you, and highlights those skills
-- The queue automatically excludes you and anyone you have already swiped on, so no profile is shown twice
+- The queue automatically excludes you and anyone you have already swiped on, so no profile is shown twice, however many people you have swiped on
 - Mutual match detection, so liking someone who has already liked you triggers a match overlay
 - An empty state for when there is nobody left to swipe on
 
 **Matches and messaging**
 
-- A matches page listing everyone you have matched with, with live client side search and a running match count
+- A matches page listing everyone you have matched with, newest match first, with live client side search and a running match count
 - One to one chat per match, with messages ordered chronologically and rendered as sent and received bubbles with timestamps
 - An open chat checks for new messages every three seconds, so replies appear without reloading the page. It stops checking while the tab is hidden and checks at once when the tab is shown again or the connection returns. When the server cannot be reached or gives no answer within 15 seconds, the chat says so under the messages and waits longer between tries, up to a minute
 - Screen readers read new messages as they arrive, and an empty or unavailable conversation says so
@@ -44,6 +44,7 @@ Someone who plays guitar but wants to learn Python, and someone who codes but wa
 - The threads share one Supabase client that uses HTTP/1.1, since httpx's HTTP/2 connections are not safe to share between threads. A Supabase request gives up when connecting takes 5 seconds or the answer stalls for 10 seconds
 - Writes stay correct when they overlap: saves of one profile run one after the other in each server process, two people can add the same new skill at once, and two likes saved at the same moment still make a match
 - Request bodies are validated with Pydantic models, and malformed input, unknown users, missing profiles and repeated swipes get a clear 4xx error instead of a server error
+- The swipe queue and the matches list read swipes and matches in pages, so they keep working past the 1,000 rows that Supabase returns for one request by default. Supabase also fails a request with more than 16 KB in its URL and headers, so they never send a long list of user ids: the queue leaves out the people you have swiped on itself, and the matches list asks for profiles 200 at a time
 - `GET /api/chat` reads a conversation in pages, so it returns all of it even past the 1,000 rows that Supabase returns for one request by default, and with an `after` message id it returns only the messages with a greater id. `POST /api/chat` returns the saved message
 - Supabase (PostgreSQL) backing auth, profiles, skills, swipes, matches and messages
 - A frontend written in plain JavaScript ES modules with no framework, plus a shared `app.js` that provides the authenticated fetch wrapper, toast alerts, inline form errors, initials based avatars and a responsive hamburger navbar
@@ -93,6 +94,8 @@ Create a project at [supabase.com](https://supabase.com), open the SQL editor an
 
 New Supabase projects ask users to confirm their email address before the first login. The link in that email leads to the Site URL in the project's authentication settings, so set it to the address where the app runs, or turn the confirmation off there.
 
+The API reads long lists, such as a user's swipes or a conversation, in pages of 1,000 rows. Keep the Max Rows setting in the project's API settings at its default of 1,000 or higher, or those lists stop after the first page.
+
 **2. Configure environment variables**
 
 Copy `.env.example` to `.env` and fill in the values from your Supabase project settings.
@@ -124,7 +127,7 @@ The app is then available at http://127.0.0.1:8000
 
 ## Tests
 
-The tests run the real app against an in-memory stand-in for Supabase, so they need no Supabase project, `.env` file or internet connection.
+The tests run the real app against an in-memory stand-in for Supabase, so they need no Supabase project, `.env` file or internet connection. Like Supabase, the stand-in fails a request with more than 16 KB in its URL and headers.
 
 ```bash
 pip install -r requirements-dev.txt
@@ -132,7 +135,7 @@ python -m playwright install chromium
 python -m pytest
 ```
 
-- `tests/test_matching.py`, `tests/test_messages.py` and `tests/test_profiles.py` cover the swipe queue and its skill ranking, mutual matches, chat access, long conversations, new messages and profiles through the API, also when two saves of one profile overlap
+- `tests/test_matching.py`, `tests/test_messages.py` and `tests/test_profiles.py` cover the swipe queue and its skill ranking, mutual matches and the matches list, including people with hundreds of swipes and matches, chat access, long conversations, new messages and profiles through the API, also when two saves of one profile overlap
 - `tests/test_api.py` covers authentication, also while Supabase Auth is down, the pages, the 404 page, what `/config` shares, that a request waiting for Supabase holds up no other request or page, and that the Supabase client uses HTTP/1.1, against a local TLS server with a throwaway certificate from the `openssl` command
 - `tests/test_browser.py` drives the pages in Chromium: the swipe buttons, the skill fit on the swipe card, the match popup, chat with new messages arriving, retries and hidden tabs, the signup and login forms, error messages and safe display of user content
 - `tests/test_schema.py` loads `schema.sql` into PostgreSQL and checks the signup and match triggers, also with two likes saved at the same moment, constraints, cascading deletes, row level security and that a database superuser can run the script twice
