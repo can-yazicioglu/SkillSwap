@@ -1,4 +1,5 @@
 import { api, requireLogin } from './app.js';
+import { confirmUnmatch, endMatch, focusUnlessMoved } from './unmatch.js';
 
 await requireLogin();
 
@@ -53,8 +54,9 @@ let sending = false;
 let failures = 0;
 let timer = null;
 
-// The note in the message list and the status line are made here rather than
-// in chat.html, so that an older copy of the page works with this script.
+// The note in the message list, the status line and the Unmatch button are
+// made here rather than in chat.html, so that an older copy of the page works
+// with this script.
 const notice = document.createElement('p');
 notice.className = 'chat-notice';
 notice.textContent = 'Loading messages...';
@@ -65,6 +67,14 @@ statusLine.id = 'chat-status';
 statusLine.className = 'chat-status';
 statusLine.setAttribute('role', 'status');
 messageList.after(statusLine);
+
+const chatHeader = chatAvatar.parentElement;
+const backLink = chatHeader.querySelector('a[href="/matches"]');
+const unmatchButton = document.createElement('button');
+unmatchButton.type = 'button';
+unmatchButton.className = 'unmatch-btn';
+unmatchButton.textContent = 'Unmatch';
+chatHeader.append(unmatchButton);
 
 chatAvatar.textContent = otherUsername ? otherUsername.slice(0, 2) : '';
 chatUsername.textContent = otherUsername || 'Chat';
@@ -238,14 +248,47 @@ async function check() {
 }
 
 // Stops checking and sending, and says why
-function stop(reason) {
+function stop(reason, isError = true) {
     stopped = true;
     clearTimeout(timer);
     timer = null;
     notice.remove();
-    setStatus(reason, true);
+    setStatus(reason, isError);
     messageInput.disabled = true;
     sendButton.disabled = true;
+    // Once the chat has stopped there is no match left to end
+    if (unmatchButton.contains(document.activeElement)) {
+        backLink?.focus();
+    }
+    unmatchButton.remove();
+}
+
+async function unmatch(event) {
+    // The second click of a double click can come from one on the dialog,
+    // which has closed under the pointer
+    if (event.detail > 1) return;
+    const confirmed = await confirmUnmatch(otherUsername);
+    // The chat can stop while the dialog is open, when the other user
+    // unmatched first. The status says so, and the button is gone.
+    if (stopped) {
+        if (backLink) focusUnlessMoved(backLink);
+        return;
+    }
+    if (!confirmed) return;
+    unmatchButton.disabled = true;
+    try {
+        stop(await endMatch(otherUsername), false);
+    } catch (error) {
+        // Unless the chat stopped while the unmatch was on its way, which its status says already
+        if (!stopped) {
+            unmatchButton.disabled = false;
+            focusUnlessMoved(unmatchButton);
+            showAlert(error.message, 'error');
+            return;
+        }
+    }
+    // The button is gone and the message field is off
+    if (backLink) focusUnlessMoved(backLink);
 }
 
 async function sendMessage() {
@@ -272,7 +315,8 @@ async function sendMessage() {
         }
     } catch (err) {
         if (CONVERSATION_CLOSED.includes(err.status)) {
-            stop(err.message);
+            // A chat that has stopped already keeps its reason, such as an unmatch
+            if (!stopped) stop(err.message);
         } else {
             showAlert(err.status ? err.message : 'The message could not be sent. Check your connection and try again.', 'error');
         }
@@ -293,6 +337,8 @@ if (!otherUsername) {
     stop('Choose someone to chat with from your matches.');
 } else {
     sendButton.addEventListener('click', sendMessage);
+    unmatchButton.setAttribute('aria-label', `Unmatch ${otherUsername}`);
+    unmatchButton.addEventListener('click', unmatch);
 
     messageInput.addEventListener('keypress', function (e) {
         if (e.key === 'Enter') {

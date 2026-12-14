@@ -103,6 +103,20 @@ def test_returned_like_creates_a_match_like_the_trigger(db, fake, alice, bob):
     assert [(m["user1_id"], m["user2_id"]) for m in fake.rows("matches")] == [tuple(sorted([alice.id, bob.id]))]
 
 
+def test_a_delete_removes_and_returns_only_the_rows_it_selects(db, fake, alice, bob, carol):
+    def pairs(rows):
+        return sorted((row["user1_id"], row["user2_id"]) for row in rows)
+
+    for first, second in ((alice, bob), (bob, alice), (alice, carol)):
+        fake.insert("matches", {"user1_id": first.id, "user2_id": second.id})
+    either_way = f"and(user1_id.eq.{alice.id},user2_id.eq.{bob.id}),and(user1_id.eq.{bob.id},user2_id.eq.{alice.id})"
+    deleted = db.table("matches").delete().or_(either_way).execute().data
+    assert pairs(deleted) == sorted([(alice.id, bob.id), (bob.id, alice.id)])
+    assert pairs(fake.rows("matches")) == [(alice.id, carol.id)]
+    assert db.table("matches").delete().or_(either_way).execute().data == []
+    assert pairs(fake.rows("matches")) == [(alice.id, carol.id)]
+
+
 def test_embedded_skill_names(db, fake, alice):
     skill = fake.insert("skills", {"name": "Go"})
     fake.insert("user_skills", {"user_id": alice.id, "skill_id": skill["id"], "type": "teach"})

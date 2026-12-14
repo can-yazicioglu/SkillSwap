@@ -251,13 +251,28 @@ def record_swipe(swiper_id: str, swiped_id: str, direction: str):
         raise
 
 
+def match_between(user_a: str, user_b: str) -> str:
+    """The filter for the matches between two users. The schema allows a pair stored either way round."""
+    return (f"and(user1_id.eq.{user_a},user2_id.eq.{user_b}),"
+            f"and(user1_id.eq.{user_b},user2_id.eq.{user_a})")
+
+
 def are_matched(user_a: str, user_b: str) -> bool:
     """Return True only if the two users have an existing match."""
-    result = supabase.table("matches").select("id").or_(
-        f"and(user1_id.eq.{user_a},user2_id.eq.{user_b}),"
-        f"and(user1_id.eq.{user_b},user2_id.eq.{user_a})"
-    ).execute()
+    result = supabase.table("matches").select("id").or_(match_between(user_a, user_b)).execute()
     return len(result.data) > 0
+
+
+def unmatch(user_id: str, other_username: str) -> bool:
+    """Ends the match between the user and the other user, for both of them, and returns whether there was one.
+
+    Their swipes stay, so neither is shown to the other in the swipe queue
+    again and they cannot match again. Their messages stay too, but neither
+    can read them, since reading a conversation needs a match.
+    """
+    other_id = find_profile("username", other_username)["id"]
+    ended = supabase.table("matches").delete().or_(match_between(user_id, other_id)).execute()
+    return len(ended.data) > 0
 
 
 def get_matches(user_id: str):

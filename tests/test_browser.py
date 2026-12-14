@@ -108,6 +108,10 @@ def error_alerts(page):
     return [alert["text"] for alert in page.evaluate("window.shownAlerts") if "alert-error" in alert["className"]]
 
 
+def success_alerts(page):
+    return [alert["text"] for alert in page.evaluate("window.shownAlerts") if "alert-success" in alert["className"]]
+
+
 def fail_swipe_requests(page, method):
     """Answers every request of this method to /api/swipe with a server error."""
     page.route("**/api/swipe", lambda route: route.fulfill(status=500, content_type="text/plain",
@@ -321,6 +325,13 @@ def test_user_content_is_shown_as_text_and_never_run(fake, open_page, alice, car
         expect(page.locator(selector).first).to_have_text(text)
         assert page.locator("img[src=x]").count() == 0
         assert page.evaluate("window.injected") is None
+
+    # So does the dialog that asks before an unmatch
+    page = open_page(alice, "/matches")
+    unmatch_button(page, name).click()
+    expect(page.get_by_role("alertdialog").get_by_role("heading")).to_have_text(f"Unmatch {name}?")
+    assert page.locator("img[src=x]").count() == 0
+    assert page.evaluate("window.injected") is None
 
 
 # The chat checks for new messages every three seconds. The tests stop the
@@ -777,6 +788,8 @@ def test_the_chat_stops_when_the_conversation_is_closed(fake, open_page, alice, 
     assert contrast(status) >= 4.5
     expect(page.locator("#message-input")).to_be_disabled()
     expect(page.locator("#send-btn")).to_be_disabled()
+    # There is no match left to end
+    expect(page.locator(".unmatch-btn")).to_have_count(0)
     # Messages already shown stay, and the page stops asking
     expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Hi Alice"])
     page.clock.run_for(20 * POLL)
@@ -789,11 +802,13 @@ def test_a_chat_with_an_unknown_or_missing_user_says_why(fake, open_page, alice)
     expect(page.locator("#chat-username")).to_have_text("nobody")
     expect(page.locator(NOTICE)).to_have_count(0)
     expect(page.locator("#message-input")).to_be_disabled()
+    expect(page.locator(".unmatch-btn")).to_have_count(0)
 
     page = open_chat(open_page, alice, None)
     expect(page.locator(STATUS)).to_have_text("Choose someone to chat with from your matches.")
     expect(page.locator("#chat-username")).to_have_text("Chat")
     expect(page.locator("#send-btn")).to_be_disabled()
+    expect(page.locator(".unmatch-btn")).to_have_count(0)
     page.clock.run_for(5 * POLL)
     assert chat_reads(page) == []
     assert error_alerts(page) == []
@@ -987,7 +1002,479 @@ def test_the_chat_works_with_an_older_copy_of_the_page(fake, open_page, alice, b
     page.fill("#message-input", "Yes")
     page.press("#message-input", "Enter")
     expect(texts).to_have_text(["Hi Alice", "Guitar on Friday?", "Yes"])
+    expect(unmatch_button(page, "bob")).to_be_visible()
     assert error_alerts(page) == []
+
+
+# Unmatching, from the matches page and from the chat
+UNMATCH_TEXT = ("You will leave each other's matches and your chat will close for both of you. "
+                "You will not see each other in Swipe again.")
+MATCH_NAMES = ".match-username"
+
+
+def unmatch_button(page, username):
+    return page.get_by_role("button", name=f"Unmatch {username}", exact=True)
+
+
+def confirm_unmatch(page, username):
+    """Answers the dialog that asks before ending the match with username"""
+    dialog = page.get_by_role("alertdialog", name=f"Unmatch {username}?", exact=True)
+    expect(dialog).to_have_accessible_description(UNMATCH_TEXT)
+    dialog.get_by_role("button", name="Unmatch", exact=True).click()
+    expect(dialog).to_have_count(0)
+
+
+def pairs(fake):
+    return sorted(tuple(sorted([row["user1_id"], row["user2_id"]])) for row in fake.rows("matches"))
+
+
+def fail_unmatches(page, **response):
+    """Answers every unmatch with this response, or as if there were no connection"""
+    page.route(lambda url: urlparse(url).path == "/api/matches",
+               lambda route: route.fallback() if route.request.method != "DELETE"
+               else route.fulfill(**response) if response else route.abort())
+
+
+def hold(page, method, path):
+    """Holds the requests of this method to this path, and returns the list they arrive in"""
+    held = []
+    page.route(lambda url: urlparse(url).path == path,
+               lambda route: held.append(route) if route.request.method == method else route.fallback())
+    return held
+
+
+def wait_for(page, held):
+    deadline = time.monotonic() + 10
+    while not held:
+        assert time.monotonic() < deadline, "the request did not come"
+        page.wait_for_timeout(20)
+
+
+def second_click(page, locator):
+    """Clicks the middle of the element with only the second click of a double click"""
+    box = locator.bounding_box()
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.down(click_count=2)
+    page.mouse.up(click_count=2)
+
+
+def record_unmatches(page):
+    unmatches = []
+    page.on("request", lambda request: unmatches.append(request.url) if request.method == "DELETE" else None)
+    return unmatches
+
+
+def test_unmatch_from_the_matches_page(fake, open_page, alice, bob, carol):
+    matched(fake, alice, bob)
+    matched(fake, alice, carol)
+    page = open_page(alice, "/matches")
+    names = page.locator(MATCH_NAMES)
+    expect(names).to_have_text(["carol", "bob"])
+    expect(page.locator("#match-count")).to_have_text("(2)")
+    assert contrast(unmatch_button(page, "bob")) >= 4.5
+
+    unmatch_button(page, "bob").click()
+    dialog = page.get_by_role("alertdialog")
+    # The focus starts on the safe choice
+    expect(dialog.get_by_role("button", name="Cancel")).to_be_focused()
+    assert contrast(dialog.get_by_role("button", name="Unmatch", exact=True)) >= 4.5
+    # In the middle of the page, although style.css resets every margin
+    box = dialog.bounding_box()
+    viewport = page.viewport_size
+    assert abs(box["x"] + box["width"] / 2 - viewport["width"] / 2) <= 1
+    assert abs(box["y"] + box["height"] / 2 - viewport["height"] / 2) <= 1
+    confirm_unmatch(page, "bob")
+
+    expect(names).to_have_text(["carol"])
+    expect(page.locator("#match-count")).to_have_text("(1)")
+    expect(page.get_by_role("status")).to_have_text("You unmatched bob.")
+    assert success_alerts(page) == ["You unmatched bob."]
+    assert pairs(fake) == [tuple(sorted([alice.id, carol.id]))]
+    # The focus goes to the row left in its place, here the one before it
+    expect(page.get_by_role("link", name="carol")).to_be_focused()
+
+    unmatch_button(page, "carol").click()
+    confirm_unmatch(page, "carol")
+    expect(page.locator("#match-container")).to_have_text("No matches for now. Swipe more!")
+    expect(page.locator("#match-count")).to_have_text("(0)")
+    expect(page.get_by_role("heading", name="Your Matches (0)")).to_be_focused()
+    assert fake.rows("matches") == []
+    assert error_alerts(page) == []
+
+
+def test_cancelling_an_unmatch_keeps_the_match(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_page(alice, "/matches")
+    unmatches = []
+    page.on("request", lambda request: unmatches.append(request.url) if request.method == "DELETE" else None)
+    button = unmatch_button(page, "bob")
+    dialog = page.get_by_role("alertdialog")
+    for cancel in (lambda: dialog.get_by_role("button", name="Cancel").click(),
+                   lambda: page.keyboard.press("Escape")):
+        button.click()
+        expect(dialog).to_be_visible()
+        cancel()
+        # The dialog leaves the page when the page gets the answer, which it
+        # acts on at once. A role locator would stop finding it a little
+        # earlier, as soon as it is hidden.
+        expect(page.locator("dialog")).to_have_count(0)
+        expect(button).to_be_enabled()
+        expect(button).to_be_focused()
+    expect(page.locator(MATCH_NAMES)).to_have_text(["bob"])
+    assert unmatches == []
+    assert len(fake.rows("matches")) == 1
+    assert page.evaluate("window.shownAlerts") == []
+
+
+def test_the_matches_page_works_with_the_keyboard(fake, open_page, alice, bob, carol):
+    matched(fake, alice, bob)
+    matched(fake, alice, carol)
+    page = open_page(alice, "/matches")
+    expect(page.locator(MATCH_NAMES)).to_have_text(["carol", "bob"])
+    expect(page.get_by_role("link", name="bob")).to_have_attribute("href", "/chat?username=bob")
+
+    page.get_by_role("link", name="carol").focus()
+    page.keyboard.press("Tab")
+    expect(unmatch_button(page, "carol")).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(page.get_by_role("link", name="bob")).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(unmatch_button(page, "bob")).to_be_focused()
+    page.keyboard.press("Enter")
+    dialog = page.get_by_role("alertdialog", name="Unmatch bob?")
+    expect(dialog.get_by_role("button", name="Cancel")).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(dialog.get_by_role("button", name="Unmatch", exact=True)).to_be_focused()
+    page.keyboard.press("Enter")
+
+    expect(page.locator(MATCH_NAMES)).to_have_text(["carol"])
+    expect(page.get_by_role("link", name="carol")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(page).to_have_url(re.compile(r"/chat\?username=carol$"))
+
+
+def test_a_click_on_a_match_opens_the_chat(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    for target in (".match-item .avatar", MATCH_NAMES):
+        page = open_page(alice, "/matches")
+        page.click(target)
+        expect(page).to_have_url(re.compile(r"/chat\?username=bob$"))
+        expect(page.locator("#chat-username")).to_have_text("bob")
+
+
+def test_unmatching_keeps_the_search(fake, open_page, alice, bob, carol):
+    dan = fake.add_user("dan@example.com", "dan")
+    for other in (bob, carol, dan):
+        matched(fake, alice, other)
+    page = open_page(alice, "/matches")
+    names = page.locator(MATCH_NAMES)
+    expect(names).to_have_text(["dan", "carol", "bob"])
+    page.fill("#search-matches", "o")
+    expect(page.locator("#match-count")).to_have_text("(2)")
+
+    unmatch_button(page, "carol").click()
+    confirm_unmatch(page, "carol")
+    expect(names).to_have_text(["dan", "bob"])
+    expect(page.locator(".match-item:visible .match-username")).to_have_text(["bob"])
+    expect(page.locator("#match-count")).to_have_text("(1)")
+    expect(page.get_by_role("link", name="bob")).to_be_focused()
+    page.fill("#search-matches", "")
+    expect(page.locator(".match-item:visible .match-username")).to_have_text(["dan", "bob"])
+    expect(page.locator("#match-count")).to_have_text("(2)")
+
+
+def test_a_match_that_ended_already_leaves_the_list(fake, api, open_page, alice, bob, carol):
+    matched(fake, alice, bob)
+    matched(fake, alice, carol)
+    page = open_page(alice, "/matches")
+    expect(page.locator(MATCH_NAMES)).to_have_text(["carol", "bob"])
+    # Bob ends the match while the page is open
+    assert api.delete("/api/matches", headers=bob.headers, params={"username": "alice"}).status_code == 200
+
+    unmatch_button(page, "bob").click()
+    confirm_unmatch(page, "bob")
+    expect(page.locator(MATCH_NAMES)).to_have_text(["carol"])
+    expect(page.get_by_role("status")).to_have_text("You are no longer matched with bob.")
+    assert error_alerts(page) == []
+
+
+@pytest.mark.parametrize("response, message", [
+    ({"status": 500, "content_type": "text/plain", "body": "Internal Server Error"},
+     "Something went wrong (error 500)"),
+    ({}, "The match could not be ended. Check your connection and try again."),
+])
+def test_an_unmatch_that_fails_keeps_the_match_and_says_why(fake, open_page, alice, bob, response, message):
+    matched(fake, alice, bob)
+    page = open_page(alice, "/matches")
+    fail_unmatches(page, **response)
+    button = unmatch_button(page, "bob")
+    button.click()
+    confirm_unmatch(page, "bob")
+    # Screen readers read the error at once
+    expect(page.get_by_role("alert")).to_have_text(message)
+    expect(page.locator(".alert-error")).to_have_text(message)
+    expect(page.get_by_role("status")).to_have_text("")
+    expect(page.locator(MATCH_NAMES)).to_have_text(["bob"])
+    expect(button).to_be_enabled()
+    expect(button).to_be_focused()
+    assert len(fake.rows("matches")) == 1
+
+
+def test_unmatch_from_the_chat(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    message(fake, bob, alice, "Hi Alice")
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Hi Alice"])
+    button = unmatch_button(page, "bob")
+    assert contrast(button) >= 4.5
+
+    # Escape keeps the chat as it was
+    button.click()
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(button).to_be_enabled()
+    expect(button).to_be_focused()
+    expect(page.locator("#message-input")).to_be_enabled()
+
+    button.click()
+    confirm_unmatch(page, "bob")
+    status = page.locator(STATUS)
+    expect(status).to_have_text("You unmatched bob.")
+    # It is what the user asked for, not an error
+    expect(status).not_to_have_class(re.compile(r"\bchat-status-error\b"))
+    assert contrast(status) >= 4.5
+    expect(page.locator("#message-input")).to_be_disabled()
+    expect(page.locator("#send-btn")).to_be_disabled()
+    expect(button).to_have_count(0)
+    expect(page.get_by_role("link", name="Back to matches")).to_be_focused()
+    assert fake.rows("matches") == []
+    # The messages shown stay on the page and in the database, and the page stops asking for new ones
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Hi Alice"])
+    reads = len(chat_reads(page))
+    page.clock.run_for(20 * POLL)
+    assert len(chat_reads(page)) == reads
+    assert [row["content"] for row in fake.rows("messages")] == ["Hi Alice"]
+    assert error_alerts(page) == []
+
+
+def test_an_unmatch_in_the_chat_that_fails_keeps_the_chat_open(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    fail_unmatches(page)
+    button = unmatch_button(page, "bob")
+    button.click()
+    confirm_unmatch(page, "bob")
+    expect(page.get_by_role("alert")).to_have_text(
+        "The match could not be ended. Check your connection and try again.")
+    expect(button).to_be_enabled()
+    expect(button).to_be_focused()
+    expect(page.locator("#message-input")).to_be_enabled()
+    expect(page.locator(STATUS)).to_have_text("")
+    assert len(fake.rows("matches")) == 1
+
+
+def test_the_chat_closes_when_the_other_user_unmatches(fake, api, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    assert api.delete("/api/matches", headers=bob.headers, params={"username": "alice"}).status_code == 200
+    page.clock.run_for(POLL)
+    expect(page.locator(STATUS)).to_have_text("You can only read conversations with users you have matched with")
+    expect(page.locator(".unmatch-btn")).to_have_count(0)
+    expect(page.locator("#message-input")).to_be_disabled()
+
+
+def test_an_unmatch_leaves_the_focus_where_the_user_moved_it(fake, open_page, alice, bob, carol):
+    matched(fake, alice, bob)
+    matched(fake, alice, carol)
+    page = open_page(alice, "/matches")
+    held = hold(page, "DELETE", "/api/matches")
+    unmatch_button(page, "bob").click()
+    confirm_unmatch(page, "bob")
+    wait_for(page, held)
+    page.click("#search-matches")
+    held[0].fallback()
+    expect(page.locator(MATCH_NAMES)).to_have_text(["carol"])
+    expect(page.locator("#search-matches")).to_be_focused()
+
+
+def test_a_failed_unmatch_leaves_the_focus_where_the_user_moved_it(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_page(alice, "/matches")
+    held = hold(page, "DELETE", "/api/matches")
+    unmatch_button(page, "bob").click()
+    confirm_unmatch(page, "bob")
+    wait_for(page, held)
+    page.click("#search-matches")
+    held[0].abort()
+    expect(page.get_by_role("alert")).to_have_text(
+        "The match could not be ended. Check your connection and try again.")
+    expect(unmatch_button(page, "bob")).to_be_enabled()
+    expect(page.locator("#search-matches")).to_be_focused()
+
+
+def test_a_failed_unmatch_in_the_chat_leaves_the_focus_where_the_user_moved_it(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    held = hold(page, "DELETE", "/api/matches")
+    unmatch_button(page, "bob").click()
+    confirm_unmatch(page, "bob")
+    wait_for(page, held)
+    # The user goes on typing while the unmatch waits for an answer
+    page.click("#message-input")
+    page.keyboard.type("see you")
+    held[0].abort()
+    expect(page.get_by_role("alert")).to_have_text(
+        "The match could not be ended. Check your connection and try again.")
+    expect(page.locator("#message-input")).to_be_focused()
+    page.keyboard.type(" soon")
+    expect(page.locator("#message-input")).to_have_value("see you soon")
+    expect(page.locator("dialog")).to_have_count(0)
+
+
+def test_the_chat_can_stop_while_the_unmatch_dialog_is_open(fake, api, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    unmatches = record_unmatches(page)
+    unmatch_button(page, "bob").click()
+    # Bob unmatches first, and the next check finds out
+    assert api.delete("/api/matches", headers=bob.headers, params={"username": "alice"}).status_code == 200
+    page.clock.run_for(POLL)
+    closed = "You can only read conversations with users you have matched with"
+    expect(page.locator(STATUS)).to_have_text(closed)
+    expect(page.locator(".unmatch-btn")).to_have_count(0)
+
+    page.get_by_role("alertdialog", name="Unmatch bob?").get_by_role("button", name="Unmatch", exact=True).click()
+    # The button that opened the dialog is gone, so the focus goes to the way back
+    expect(page.get_by_role("link", name="Back to matches")).to_be_focused()
+    expect(page.locator(STATUS)).to_have_text(closed)
+    assert unmatches == []
+
+
+def test_an_unmatch_that_fails_after_the_chat_stopped_keeps_the_status(fake, api, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    held = hold(page, "DELETE", "/api/matches")
+    unmatch_button(page, "bob").click()
+    confirm_unmatch(page, "bob")
+    wait_for(page, held)
+    # Bob unmatches too, and the next check finds out before Alice's unmatch gets an answer
+    assert api.delete("/api/matches", headers=bob.headers, params={"username": "alice"}).status_code == 200
+    page.clock.run_for(POLL)
+    closed = "You can only read conversations with users you have matched with"
+    expect(page.locator(STATUS)).to_have_text(closed)
+
+    with page.expect_console_message(lambda message: "API Error [DELETE /matches" in message.text):
+        held[0].abort()
+    page.evaluate("0")
+    expect(page.locator(STATUS)).to_have_text(closed)
+    assert error_alerts(page) == []
+    expect(page.locator(".unmatch-btn")).to_have_count(0)
+    expect(page.get_by_role("link", name="Back to matches")).to_be_focused()
+
+
+def test_a_message_refused_after_an_unmatch_keeps_the_unmatch_status(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    held = hold(page, "POST", "/api/chat")
+    page.fill("#message-input", "Bye")
+    page.press("#message-input", "Enter")
+    wait_for(page, held)
+    unmatch_button(page, "bob").click()
+    confirm_unmatch(page, "bob")
+    expect(page.locator(STATUS)).to_have_text("You unmatched bob.")
+
+    # The message reaches the server after the unmatch, which refuses it
+    with page.expect_console_message(lambda message: "API Error [POST /chat]" in message.text):
+        held[0].fallback()
+    page.evaluate("0")
+    expect(page.locator(STATUS)).to_have_text("You unmatched bob.")
+    assert fake.rows("messages") == []
+
+
+def test_the_second_click_of_a_double_click_does_nothing(fake, open_page, alice, bob, carol):
+    matched(fake, alice, bob)
+    matched(fake, alice, carol)
+    page = open_page(alice, "/matches")
+    expect(page.locator(MATCH_NAMES)).to_have_text(["carol", "bob"])
+    unmatches = record_unmatches(page)
+
+    # The first click of a double click opened the dialog, and the second one
+    # lands on it
+    unmatch_button(page, "bob").click()
+    dialog = page.get_by_role("alertdialog", name="Unmatch bob?")
+    for name in ("Unmatch", "Cancel"):
+        second_click(page, dialog.get_by_role("button", name=name, exact=True))
+        expect(dialog).to_be_visible()
+    dialog.get_by_role("button", name="Cancel").click()
+    expect(page.locator("dialog")).to_have_count(0)
+
+    # The first click closed the dialog, and the second one lands on the row behind it
+    for target in (unmatch_button(page, "carol"), page.get_by_role("link", name="carol"),
+                   page.locator(".match-item .avatar").first):
+        second_click(page, target)
+    page.wait_for_timeout(300)
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(page).to_have_url(re.compile(r"/matches$"))
+    assert unmatches == []
+    assert len(fake.rows("matches")) == 2
+
+    # The same in the chat
+    chat = open_chat(open_page, alice, "bob")
+    expect(chat.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    second_click(chat, unmatch_button(chat, "bob"))
+    chat.evaluate("0")
+    expect(chat.locator("dialog")).to_have_count(0)
+
+
+def test_a_double_click_on_unmatch_ends_the_match_once_and_stays_on_the_page(fake, open_page, alice):
+    names = [f"user{number}" for number in range(9)]
+    for name in names:
+        matched(fake, alice, fake.add_user(f"{name}@example.com", name))
+    page = open_page(alice, "/matches")
+    expect(page.locator(MATCH_NAMES)).to_have_count(9)
+    unmatches = record_unmatches(page)
+
+    # In the dialog, whose Unmatch button has a row behind it
+    unmatch_button(page, "user4").click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Unmatch", exact=True).dblclick()
+    expect(page.locator(MATCH_NAMES)).to_have_count(8)
+    page.wait_for_timeout(300)
+    expect(page).to_have_url(re.compile(r"/matches$"))
+    assert len(unmatches) == 1
+    assert len(fake.rows("matches")) == 8
+
+    # On a phone the dialog's Unmatch button can open over the one clicked
+    page.set_viewport_size({"width": 320, "height": 640})
+    page.evaluate("window.scrollTo(0, 0)")
+    unmatch_button(page, "user8").dblclick()
+    expect(page.get_by_role("alertdialog", name="Unmatch user8?")).to_be_visible()
+    page.wait_for_timeout(300)
+    assert len(unmatches) == 1
+    assert len(fake.rows("matches")) == 8
+
+
+@pytest.mark.parametrize("path, avatar", [("/matches", ".match-item .avatar"), ("/chat?username={name}", "#chat-avatar")])
+def test_a_long_name_leaves_room_for_the_unmatch_button_on_a_phone(fake, open_page, alice, path, avatar):
+    name = "x" * 80
+    matched(fake, alice, fake.add_user("long@example.com", name))
+    page = open_page(alice, path.format(name=name))
+    page.set_viewport_size({"width": 320, "height": 640})
+    button = unmatch_button(page, name)
+    expect(button).to_be_visible()
+    # Rows on the matches page grow into place, and sizes are only final after that
+    page.evaluate("() => Promise.all(document.getAnimations().map((animation) => animation.finished))")
+    box = button.bounding_box()
+    assert box["x"] >= 0 and box["x"] + box["width"] <= 320
+    assert page.evaluate("document.documentElement.scrollWidth") <= 320
+    # The name wraps, and the round avatar keeps its shape
+    box = page.locator(avatar).bounding_box()
+    assert box["width"] == box["height"] >= 40
 
 
 def open_form(open_page, path, before_load=None):

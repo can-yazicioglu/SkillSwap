@@ -386,3 +386,87 @@ def test_swiping_on_an_unknown_user_is_not_found(api, fake, alice):
     assert response.status_code == 404
     assert response.json() == {"detail": "User not found"}
     assert fake.rows("swipes") == []
+
+
+def unmatch(api, user, username):
+    return api.delete("/api/matches", headers=user.headers, params={"username": username})
+
+
+def test_unmatching_ends_the_match_for_both_users(api, fake, alice, bob, carol):
+    for other in (bob, carol):
+        assert swipe(api, alice, other.id, "like").status_code == 200
+        assert swipe(api, other, alice.id, "like").status_code == 200
+
+    response = unmatch(api, bob, "alice")
+    assert response.status_code == 200
+    assert response.json() == {"success": True}
+    assert api.get("/api/matches", headers=alice.headers).json() == {"usernames": ["carol"]}
+    assert api.get("/api/matches", headers=bob.headers).json() is None
+    assert not database.are_matched(alice.id, bob.id)
+    assert database.are_matched(alice.id, carol.id)
+
+
+def test_unmatched_users_are_never_shown_to_each_other_again(api, fake, alice, bob, carol):
+    assert swipe(api, alice, bob.id, "like").status_code == 200
+    assert swipe(api, bob, alice.id, "like").status_code == 200
+    assert unmatch(api, alice, "bob").status_code == 200
+
+    # Both likes stay, so the queue leaves them out, and a new swipe, which
+    # could make a new match, is refused
+    assert len(fake.rows("swipes")) == 2
+    assert queue_order(api, alice) == ["carol"]
+    assert queue_order(api, bob) == ["carol"]
+    for user, other in ((alice, bob), (bob, alice)):
+        assert swipe(api, user, other.id, "like").status_code == 409
+    assert fake.rows("matches") == []
+
+
+def test_unmatching_removes_a_pair_stored_both_ways(api, fake, alice, bob, carol):
+    # The schema allows the same pair stored both ways round
+    fake.insert("matches", {"user1_id": alice.id, "user2_id": bob.id})
+    fake.insert("matches", {"user1_id": bob.id, "user2_id": alice.id})
+    fake.insert("matches", {"user1_id": carol.id, "user2_id": bob.id})
+    assert unmatch(api, alice, "bob").status_code == 200
+    assert [(row["user1_id"], row["user2_id"]) for row in fake.rows("matches")] == [(carol.id, bob.id)]
+    assert api.get("/api/matches", headers=alice.headers).json() is None
+    assert api.get("/api/matches", headers=bob.headers).json() == {"usernames": ["carol"]}
+
+
+def test_unmatching_without_a_match_is_not_found(api, fake, alice, bob, carol):
+    # A like that was not returned is no match, and neither is someone else's match
+    assert swipe(api, alice, bob.id, "like").status_code == 200
+    fake.insert("matches", {"user1_id": bob.id, "user2_id": carol.id})
+    for user, username in ((alice, "bob"), (bob, "alice"), (alice, "carol")):
+        response = unmatch(api, user, username)
+        assert response.status_code == 404
+        assert response.json() == {"detail": "You are not matched with this user"}
+    assert len(fake.rows("matches")) == 1
+
+
+def test_a_match_ended_by_one_user_is_not_found_for_the_other(api, fake, alice, bob):
+    assert swipe(api, alice, bob.id, "like").status_code == 200
+    assert swipe(api, bob, alice.id, "like").status_code == 200
+    assert unmatch(api, alice, "bob").status_code == 200
+    for user, username in ((alice, "bob"), (bob, "alice")):
+        response = unmatch(api, user, username)
+        assert response.status_code == 404
+        assert response.json() == {"detail": "You are not matched with this user"}
+
+
+def test_unmatching_an_unknown_user_is_not_found(api, fake, alice, bob):
+    assert swipe(api, alice, bob.id, "like").status_code == 200
+    assert swipe(api, bob, alice.id, "like").status_code == 200
+    response = unmatch(api, alice, "nobody")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "User not found"}
+    assert len(fake.rows("matches")) == 1
+
+
+def test_unmatching_needs_a_username_that_can_be_stored(api, fake, alice, bob):
+    assert swipe(api, alice, bob.id, "like").status_code == 200
+    assert swipe(api, bob, alice.id, "like").status_code == 200
+    assert api.delete("/api/matches", headers=alice.headers).status_code == 422
+    response = unmatch(api, alice, "bob\x00")
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["msg"] == "Text cannot contain NUL characters"
+    assert len(fake.rows("matches")) == 1

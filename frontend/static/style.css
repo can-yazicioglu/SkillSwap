@@ -305,7 +305,8 @@ textarea.form-input {
 }
 
 .btn-danger {
-  background: var(--accent-red);
+  /* Darker than --accent-red, on which white text has a contrast of only 4.2:1 */
+  background: #C62828;
   color: var(--text-white);
 }
 
@@ -655,6 +656,80 @@ textarea.form-input {
 
 .match-username {
   font-weight: bold;
+  overflow-wrap: anywhere;
+}
+
+/* The name is the link to the chat */
+.match-username:hover {
+  text-decoration: underline;
+}
+
+/* Ends a match, on the matches page and in the chat header */
+.unmatch-btn {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 6px 14px;
+  border: 1px solid #C62828;
+  border-radius: var(--radius-sm);
+  background: var(--bg-white);
+  color: #C62828;
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.unmatch-btn:hover {
+  background: #FDECEA;
+}
+
+.unmatch-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* A long name wraps in the chat header, and the avatar keeps its size */
+#chat-username {
+  overflow-wrap: anywhere;
+}
+
+#chat-avatar {
+  flex-shrink: 0;
+}
+
+/* The dialog that asks before an unmatch. The reset at the top of this file
+   takes away the margin that centres a dialog, so it is set again here. */
+.confirm-dialog {
+  width: min(420px, calc(100% - 32px));
+  margin: auto;
+  padding: 24px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: var(--bg-white);
+  color: var(--text-dark);
+  box-shadow: var(--shadow-lg);
+}
+
+.confirm-dialog::backdrop {
+  background: rgba(18, 18, 18, 0.6);
+}
+
+.confirm-dialog h2 {
+  margin-bottom: 8px;
+  font-size: 1.25rem;
+  overflow-wrap: anywhere;
+}
+
+.confirm-dialog p {
+  margin-bottom: 20px;
+}
+
+.confirm-dialog-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .match-last-message {
@@ -746,6 +821,19 @@ textarea.form-input {
 
 .hidden {
   display: none !important;
+}
+
+/* Text for screen readers only */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 /* --- Responsive: Tablet & below --- */

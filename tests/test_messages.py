@@ -61,6 +61,23 @@ def test_users_who_have_not_matched_cannot_read_or_send(api, fake, alice, bob):
     assert fake.rows("messages") == []
 
 
+def test_unmatched_users_can_no_longer_read_or_send(api, fake, alice, bob):
+    match(api, alice, bob)
+    assert send(api, bob, "alice", "Hi Alice").status_code == 200
+    response = api.delete("/api/matches", headers=alice.headers, params={"username": "bob"})
+    assert response.status_code == 200
+
+    for user, other_username in ((alice, "bob"), (bob, "alice")):
+        response = read(api, user, other_username)
+        assert response.status_code == 403
+        assert response.json() == {"detail": "You can only read conversations with users you have matched with"}
+        response = send(api, user, other_username, "Still there?")
+        assert response.status_code == 403
+        assert response.json() == {"detail": "You can only message users you have matched with"}
+    # The messages are kept, but neither of them can read them now
+    assert [row["content"] for row in fake.rows("messages")] == ["Hi Alice"]
+
+
 def test_unknown_username_is_not_found(api, fake, alice):
     for response in (read(api, alice, "nobody"), send(api, alice, "nobody", "hello")):
         assert response.status_code == 404

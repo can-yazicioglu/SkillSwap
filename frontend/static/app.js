@@ -154,6 +154,8 @@ function showAlert(message, type = "info") {
 
   const alert = document.createElement("div");
   alert.className = `alert alert-${type} alert-toast`;
+  // Screen readers read an error as soon as it appears
+  if (type === "error") alert.setAttribute("role", "alert");
   alert.textContent = message;
   document.body.appendChild(alert);
 

@@ -201,3 +201,39 @@ begin
                    and user2_id = '00000000-0000-4000-8000-0000000000d4'),
         'matching stopped working after running schema.sql again';
 end $$;
+
+-- Ending a match deletes it, either way round as the API does. The likes and
+-- messages stay, and since neither user can swipe on the other again, nothing
+-- makes the match again.
+insert into messages (sender_id, receiver_id, content)
+values ('00000000-0000-4000-8000-0000000000d4', '00000000-0000-4000-8000-0000000000b2', 'Hi Bob');
+delete from matches
+where (user1_id = '00000000-0000-4000-8000-0000000000d4' and user2_id = '00000000-0000-4000-8000-0000000000b2')
+   or (user1_id = '00000000-0000-4000-8000-0000000000b2' and user2_id = '00000000-0000-4000-8000-0000000000d4');
+
+do $$
+declare
+    bob constant uuid := '00000000-0000-4000-8000-0000000000b2';
+    dan constant uuid := '00000000-0000-4000-8000-0000000000d4';
+begin
+    assert not exists (select 1 from matches where bob in (user1_id, user2_id) and dan in (user1_id, user2_id)),
+        'the ended match is still there';
+    assert (select count(*) from swipes where swiper_id in (bob, dan) and swiped_id in (bob, dan)) = 2,
+        'ending a match changed the likes';
+    assert (select count(*) from messages where sender_id = dan and receiver_id = bob) = 1,
+        'ending a match deleted the messages';
+    begin
+        insert into swipes (swiper_id, swiped_id, direction) values (dan, bob, 'like');
+        raise exception 'a user could swipe again on someone they had unmatched';
+    exception when unique_violation then
+        null;
+    end;
+    begin
+        insert into swipes (swiper_id, swiped_id, direction) values (bob, dan, 'like');
+        raise exception 'a user could swipe again on someone who had unmatched them';
+    exception when unique_violation then
+        null;
+    end;
+    assert not exists (select 1 from matches where bob in (user1_id, user2_id) and dan in (user1_id, user2_id)),
+        'the ended match came back';
+end $$;

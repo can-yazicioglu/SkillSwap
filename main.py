@@ -20,6 +20,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from supabase import AuthRetryableError
 
 from backend.database import supabase, get_profile, save_profile, get_next_swipe, record_swipe, get_matches, get_messages, save_message
+from backend.database import unmatch
 from backend.database import AlreadySwipedError, NoProfileError, NotFoundError
 
 load_dotenv()
@@ -184,6 +185,18 @@ def api_record_swipe(data: SwipeRequest, user = Depends(get_current_user)):
 @app.get("/api/matches")
 def api_get_matches(user = Depends(get_current_user)):
     return get_matches(user.user.id)
+
+
+@app.delete("/api/matches")
+def api_unmatch(username: Text, user = Depends(get_current_user)):
+    """Ends the match with the user of this username, for both of them, which closes their conversation."""
+    try:
+        ended = unmatch(user.user.id, username)
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail="User not found") from None
+    if not ended:
+        raise HTTPException(status_code=404, detail="You are not matched with this user")
+    return { "success": True }
 
 
 @app.get("/api/chat")

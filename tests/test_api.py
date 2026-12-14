@@ -15,7 +15,8 @@ from test_messages import match
 
 ROOT = Path(__file__).resolve().parent.parent
 API_ROUTES = [("get", "/api/profile"), ("post", "/api/profile"), ("get", "/api/swipe"), ("post", "/api/swipe"),
-              ("get", "/api/matches"), ("get", "/api/chat?username=bob"), ("post", "/api/chat")]
+              ("get", "/api/matches"), ("delete", "/api/matches?username=bob"), ("get", "/api/chat?username=bob"),
+              ("post", "/api/chat")]
 PAGES = {
     "/": "SkillSwap",
     "/login": "Login - SkillSwap",
