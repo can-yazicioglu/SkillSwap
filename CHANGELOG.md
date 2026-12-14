@@ -12,6 +12,7 @@
 - The chat checks for new messages every three seconds while it is open, so replies appear without reloading the page. It stops checking while the tab is hidden and checks at once when the tab is shown again or the connection returns. When the server cannot be reached or gives no answer within 15 seconds, the chat says so under the messages and waits longer between tries, up to a minute. `GET /api/chat` takes a new optional `after` parameter, a message id, and then returns only messages with a greater id.
 - `POST /api/chat` returns the saved message in a new `message` field, in the same form as `GET /api/chat` returns messages.
 - The chat says when a conversation has no messages yet, and why it cannot be used when the other user is not found or the session has ended.
+- Unmatching. The matches page and the chat have an Unmatch button, which asks for confirmation in a dialog. The match then ends for both people and their chat closes for both. Both have already swiped on each other, so neither appears in the other's swipe queue again and they cannot match again. Their messages stay in the database, but neither can read them. A chat that is open on the other side stops at its next check and says why. The new `DELETE /api/matches?username=` route ends a match, and answers 404 when the user is unknown or the two are not matched.
 
 ### Changed
 
@@ -22,6 +23,8 @@
 - When Supabase Auth is down, busy or cannot be reached, `/api` routes answer 503 with "Sign-in could not be checked. Try again in a moment." instead of 401 "Not authenticated", since the token may well be good. Tokens that Supabase Auth refuses still get 401.
 - The server talks to Supabase over HTTP/1.1 instead of HTTP/2, since the `/api` routes now share one Supabase client between threads and httpx's HTTP/2 connections are not safe for that. A Supabase request gives up when connecting takes 5 seconds or the answer stalls for 10 seconds. Before, Supabase Auth requests gave up after 5 seconds and database requests could wait 2 minutes. `requirements.txt` now also pins httpx, which the app uses directly.
 - The matches page lists the newest match first. Before, it had no set order.
+- On the matches page each name is a link to the chat, so the chat can also be opened with the keyboard, and screen readers no longer read the two letters in the avatar before each name.
+- Error toasts have the alert role, so screen readers read them as soon as they appear, on every page.
 
 ### Fixed
 

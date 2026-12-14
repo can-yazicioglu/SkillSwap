@@ -32,7 +32,8 @@ Someone who plays guitar but wants to learn Python, and someone who codes but wa
 
 **Matches and messaging**
 
-- A matches page listing everyone you have matched with, newest match first, with live client side search and a running match count
+- A matches page listing everyone you have matched with, newest match first, with live client side search and a running match count. Each name is a link to the chat with that person, so the page also works with the keyboard
+- Unmatching from the matches page or the chat, after a confirmation dialog. The match ends for both people and their chat closes for both. Both have already swiped on each other, so neither sees the other in Swipe again and they cannot match again. Their messages stay in the database, but neither can open the conversation any more, and a chat that is open on the other side stops at its next check
 - One to one chat per match, with messages ordered chronologically and rendered as sent and received bubbles with timestamps
 - An open chat checks for new messages every three seconds, so replies appear without reloading the page. It stops checking while the tab is hidden and checks at once when the tab is shown again or the connection returns. When the server cannot be reached or gives no answer within 15 seconds, the chat says so under the messages and waits longer between tries, up to a minute
 - Screen readers read new messages as they arrive, and an empty or unavailable conversation says so
@@ -46,6 +47,7 @@ Someone who plays guitar but wants to learn Python, and someone who codes but wa
 - Request bodies are validated with Pydantic models, and malformed input, unknown users, missing profiles and repeated swipes get a clear 4xx error instead of a server error
 - The swipe queue and the matches list read swipes and matches in pages, so they keep working past the 1,000 rows that Supabase returns for one request by default. Supabase also fails a request with more than 16 KB in its URL and headers, so they never send a long list of user ids: the queue leaves out the people you have swiped on itself, and the matches list asks for profiles 200 at a time
 - `GET /api/chat` reads a conversation in pages, so it returns all of it even past the 1,000 rows that Supabase returns for one request by default, and with an `after` message id it returns only the messages with a greater id. `POST /api/chat` returns the saved message
+- `DELETE /api/matches?username=` ends a match for both people, whichever way round the pair is stored, and answers 404 when the user is unknown or the two are not matched
 - Supabase (PostgreSQL) backing auth, profiles, skills, swipes, matches and messages
 - A frontend written in plain JavaScript ES modules with no framework, plus a shared `app.js` that provides the authenticated fetch wrapper, toast alerts, inline form errors, initials based avatars and a responsive hamburger navbar
 - Static pages served directly by FastAPI, including a custom 404 page
@@ -135,10 +137,10 @@ python -m playwright install chromium
 python -m pytest
 ```
 
-- `tests/test_matching.py`, `tests/test_messages.py` and `tests/test_profiles.py` cover the swipe queue and its skill ranking, mutual matches and the matches list, including people with hundreds of swipes and matches, chat access, long conversations, new messages and profiles through the API, also when two saves of one profile overlap
+- `tests/test_matching.py`, `tests/test_messages.py` and `tests/test_profiles.py` cover the swipe queue and its skill ranking, mutual matches, unmatching and the matches list, including people with hundreds of swipes and matches, chat access, long conversations, new messages and profiles through the API, also when two saves of one profile overlap
 - `tests/test_api.py` covers authentication, also while Supabase Auth is down, the pages, the 404 page, what `/config` shares, that a request waiting for Supabase holds up no other request or page, and that the Supabase client uses HTTP/1.1, against a local TLS server with a throwaway certificate from the `openssl` command
-- `tests/test_browser.py` drives the pages in Chromium: the swipe buttons, the skill fit on the swipe card, the match popup, chat with new messages arriving, retries and hidden tabs, the signup and login forms, error messages and safe display of user content
-- `tests/test_schema.py` loads `schema.sql` into PostgreSQL and checks the signup and match triggers, also with two likes saved at the same moment, constraints, cascading deletes, row level security and that a database superuser can run the script twice
+- `tests/test_browser.py` drives the pages in Chromium: the swipe buttons, the skill fit on the swipe card, the match popup, the matches page and unmatching, also with the keyboard and on a narrow phone screen, chat with new messages arriving, retries and hidden tabs, the signup and login forms, error messages and safe display of user content
+- `tests/test_schema.py` loads `schema.sql` into PostgreSQL and checks the signup and match triggers, also with two likes saved at the same moment, that an ended match stays ended, constraints, cascading deletes, row level security and that a database superuser can run the script twice
 
 The schema test needs `psql` and a PostgreSQL server where it may create a throwaway database. It is skipped unless `SKILLSWAP_TEST_POSTGRES=1` is set, with the standard `PG*` variables pointing at the server:
 
