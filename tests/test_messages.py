@@ -2,6 +2,7 @@
 import pytest
 
 import backend.database as database
+import main
 
 
 def match(api, first, second):
@@ -113,6 +114,28 @@ def test_refused_message_text_gets_a_clear_reason(api, fake, alice, bob, body, m
     assert response.status_code == 422
     assert response.json()["detail"][0]["msg"] == message
     assert fake.rows("messages") == []
+
+
+def test_a_message_has_a_length_limit(api, fake, alice, bob):
+    match(api, alice, bob)
+    longest = "x" * main.MAX_MESSAGE_LENGTH
+    assert send(api, alice, "bob", longest).status_code == 200
+    response = send(api, alice, "bob", longest + "x")
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["msg"] == "A message can have at most 2,000 characters"
+    assert [row["content"] for row in fake.rows("messages")] == [longest]
+
+    # Characters count, not bytes
+    emoji = "\N{GRINNING FACE}" * main.MAX_MESSAGE_LENGTH
+    assert send(api, alice, "bob", emoji).status_code == 200
+    assert [row["content"] for row in fake.rows("messages")] == [longest, emoji]
+
+
+def test_messages_saved_before_the_limit_still_load(api, alice, bob):
+    match(api, alice, bob)
+    longer = "x" * (main.MAX_MESSAGE_LENGTH * 5)
+    database.save_message(bob.id, "alice", longer)
+    assert contents(read(api, alice, "bob")) == [(longer, 0)]
 
 
 def test_reading_a_chat_with_a_nul_character_in_the_username_is_refused(api, alice):

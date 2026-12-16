@@ -12,6 +12,11 @@ const learnContainer = document.getElementById('learn-skills-container');
 let teachSkills = profile.teach_skills ?? [];
 let learnSkills = profile.learn_skills ?? [];
 
+// The most characters a bio can have and the most skills a list can have.
+// The server refuses more too.
+const MAX_BIO_LENGTH = 1000;
+const MAX_SKILLS = 50;
+
 function createSkillTag(skill, type) {
   const span = document.createElement('span');
   span.className = `skill-tag skill-tag-${type}`;
@@ -51,6 +56,10 @@ document.getElementById('add-teach-btn').addEventListener('click', () => {
   const value = input.value.trim();
   if (!value) return;
   if (teachSkills.includes(value)) return;
+  if (teachSkills.length >= MAX_SKILLS) {
+    showAlert(`You can list at most ${MAX_SKILLS} skills to teach`, 'error');
+    return;
+  }
   teachSkills.push(value);
   renderTags();
   input.value = '';
@@ -61,6 +70,10 @@ document.getElementById('add-learn-btn').addEventListener('click', () => {
   const value = input.value.trim();
   if (!value) return;
   if (learnSkills.includes(value)) return;
+  if (learnSkills.length >= MAX_SKILLS) {
+    showAlert(`You can list at most ${MAX_SKILLS} skills to learn`, 'error');
+    return;
+  }
   learnSkills.push(value);
   renderTags();
   input.value = '';
@@ -68,8 +81,18 @@ document.getElementById('add-learn-btn').addEventListener('click', () => {
 
 document.getElementById('save-btn').addEventListener('click', async (e) => {
   e.preventDefault();
+  clearError('bio');
 
-  const bio = document.getElementById('bio').value.trim();
+  const bioInput = document.getElementById('bio');
+  const bio = bioInput.value.trim();
+  // A string's length counts an emoji as two, the server counts it as one
+  const bioLength = Array.from(bio).length;
+  if (bioLength > MAX_BIO_LENGTH) {
+    showError('bio', `A bio can have at most ${MAX_BIO_LENGTH.toLocaleString('en-US')} characters. ` +
+      `Yours has ${bioLength.toLocaleString('en-US')}.`);
+    bioInput.focus();
+    return;
+  }
 
   try {
     await api('/profile', 'POST', {

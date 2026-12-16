@@ -99,6 +99,9 @@ async function api(endpoint, method = "GET", body = null, { signal } = {}) {
 // FastAPI errors carry a "detail" string, or a list of problems when the
 // request body is not valid. A crash may not send JSON at all.
 function errorMessage(data, status) {
+  // The server answers 413 to a request body over its size limit, in plain
+  // text when the request gave the size of the body up front
+  if (status === 413) return "This is too long to send. Shorten it and try again.";
   const detail = data?.detail;
   if (typeof detail === "string") return detail;
   if (Array.isArray(detail) && typeof detail[0]?.msg === "string") return detail[0].msg;

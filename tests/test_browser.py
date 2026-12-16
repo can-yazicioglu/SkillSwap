@@ -6,20 +6,17 @@ Install the browser once with: python -m playwright install chromium
 """
 import os
 import re
-import socket
-import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
 import pytest
-import uvicorn
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect, sync_playwright
 
 import main
-from backend.database import save_profile
+from backend.database import get_profile, save_profile
 from test_messages import MESSAGE_TIMES, SENT_ORDER
 
 STUB = (Path(__file__).resolve().parent / "supabase_stub.js").read_text()
@@ -50,22 +47,6 @@ def browser():
             pytest.skip(f"Chromium is not installed, run: python -m playwright install chromium ({error})")
         yield chromium
         chromium.close()
-
-
-@pytest.fixture
-def server(fake):
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind(("127.0.0.1", 0))
-    app_server = uvicorn.Server(uvicorn.Config(main.app, log_level="warning"))
-    thread = threading.Thread(target=app_server.run, kwargs={"sockets": [listener]}, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10
-    while not app_server.started:
-        assert time.monotonic() < deadline, "the app did not start"
-        time.sleep(0.02)
-    yield f"http://127.0.0.1:{listener.getsockname()[1]}"
-    app_server.should_exit = True
-    thread.join(timeout=10)
 
 
 @pytest.fixture
@@ -931,6 +912,22 @@ def test_a_message_that_is_not_sent_stays_in_the_input(fake, open_page, alice, b
     expect(page.locator(STATUS)).to_have_text("")
 
 
+def test_a_message_over_the_length_limit_stays_in_the_input(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    # The second one is longer than a request body may be
+    for text, alert in [("x" * (main.MAX_MESSAGE_LENGTH + 1), "A message can have at most 2,000 characters"),
+                        ("x" * main.MAX_BODY_SIZE, "This is too long to send. Shorten it and try again.")]:
+        page.fill("#message-input", text)
+        page.press("#message-input", "Enter")
+        expect(page.locator(".alert-error")).to_have_text(alert)
+        expect(page.locator("#message-input")).to_have_value(text)
+        expect(page.locator("#send-btn")).to_be_enabled()
+    expect(page.locator(MESSAGE_TEXTS)).to_have_count(0)
+    assert fake.rows("messages") == []
+
+
 def test_a_send_to_a_closed_conversation_stops_the_chat(fake, open_page, alice, bob):
     matched(fake, alice, bob)
     page = open_chat(open_page, alice, "bob")
@@ -1668,6 +1665,10 @@ def test_login_errors_are_read_with_their_fields(open_page):
     (409, "application/json", '{"detail": "You have already swiped on this user"}',
      "You have already swiped on this user"),
     (422, "application/json", '{"detail": [null]}', "Something went wrong (error 422)"),
+    # A body over the size limit, which the server answers in plain text, or in
+    # JSON when the body came in chunks
+    (413, "text/plain", "Content Too Large", "This is too long to send. Shorten it and try again."),
+    (413, "application/json", '{"detail": "Content Too Large"}', "This is too long to send. Shorten it and try again."),
 ])
 def test_failed_requests_show_the_server_message(fake, open_page, alice, bob, status, content_type, body, message):
     page = open_page(alice, "/swipe")
@@ -1676,3 +1677,48 @@ def test_failed_requests_show_the_server_message(fake, open_page, alice, bob, st
                if route.request.method == "POST" else route.fallback())
     page.click("#btn-pass")
     expect(page.locator(".alert-error")).to_have_text(message)
+
+
+def test_profile_setup_keeps_to_the_limits(fake, open_page, alice):
+    # A profile saved before the limits can be over them
+    teach = [f"Skill {number}" for number in range(main.MAX_SKILLS)]
+    learn = [f"Topic {number}" for number in range(main.MAX_SKILLS + 1)]
+    long_bio = "x" * (main.MAX_BIO_LENGTH + 200)
+    save_profile(alice.id, long_bio, teach_skills=teach, learn_skills=learn)
+    page = open_page(alice, "/profile-setup")
+    teach_tags = page.locator("#teach-skills-container .skill-tag")
+    expect(teach_tags).to_have_count(main.MAX_SKILLS)
+    bio = page.locator("#bio")
+    expect(bio).to_have_value(long_bio)
+
+    # A full list takes no more skills
+    page.fill("#teach-skill-input", "One more")
+    page.click("#add-teach-btn")
+    expect(page.locator(".alert-error")).to_have_text("You can list at most 50 skills to teach")
+    expect(teach_tags).to_have_count(main.MAX_SKILLS)
+    expect(page.locator("#teach-skill-input")).to_have_value("One more")
+
+    # The bio says how long it is, next to the field, and nothing is sent
+    page.click("#save-btn")
+    expect(page.locator("#bio-error")).to_have_text("A bio can have at most 1,000 characters. Yours has 1,200.")
+    expect(bio).to_be_focused()
+    expect(bio).to_have_attribute("aria-invalid", "true")
+    expect(bio).to_have_accessible_description("A bio can have at most 1,000 characters. Yours has 1,200.")
+
+    # An emoji counts as one character, as on the server. The server then
+    # refuses the list that is too long.
+    emoji = "\N{GRINNING FACE}" * main.MAX_BIO_LENGTH
+    bio.fill(emoji)
+    page.click("#save-btn")
+    expect(page.locator(".alert-error")).to_have_text("You can list at most 50 skills to learn")
+    expect(page.locator("#bio-error")).to_be_hidden()
+    expect(bio).not_to_have_attribute("aria-invalid", "true")
+    expect(page).to_have_url(re.compile(r"/profile-setup$"))
+    assert fake.rows("profiles", id=alice.id)[0]["bio"] == long_bio
+
+    page.click('#learn-skills-container .tag-remove[data-skill="Topic 50"]')
+    page.click("#save-btn")
+    expect(page.locator(".alert-success")).to_have_text("Profile saved!")
+    expect(page).to_have_url(re.compile(r"/swipe$"))
+    profile = get_profile(alice.id)
+    assert (profile["bio"], profile["teach_skills"], profile["learn_skills"]) == (emoji, teach, learn[:-1])

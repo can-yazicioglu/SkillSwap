@@ -1,11 +1,13 @@
 """Reading and saving your own profile and skill lists."""
 import asyncio
+import json
 import re
 import threading
 
 import pytest
 
 import main
+from backend.database import save_profile
 
 
 def save(api, user, **body):
@@ -124,6 +126,72 @@ def test_the_profile_page_stops_skill_names_at_the_same_length(api):
     page = api.get("/profile-setup").text
     for input_id in ("teach-skill-input", "learn-skill-input"):
         assert re.search(rf'id="{input_id}"[^>]* maxlength="{main.MAX_SKILL_LENGTH}"', page), input_id
+
+
+def test_a_bio_has_a_length_limit(api, alice):
+    longest = "x" * main.MAX_BIO_LENGTH
+    assert save(api, alice, bio=longest).status_code == 200
+    response = save(api, alice, bio=longest + "x")
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["msg"] == "A bio can have at most 1,000 characters"
+    assert api.get("/api/profile", headers=alice.headers).json()["bio"] == longest
+
+    # Characters count, not bytes
+    emoji = "\N{GRINNING FACE}" * main.MAX_BIO_LENGTH
+    assert save(api, alice, bio=emoji).status_code == 200
+    assert api.get("/api/profile", headers=alice.headers).json()["bio"] == emoji
+
+
+@pytest.mark.parametrize("field, kind", [("teach_skills", "teach"), ("learn_skills", "learn")])
+def test_each_skill_list_has_a_limit(api, fake, alice, field, kind):
+    names = [f"Skill {number}" for number in range(main.MAX_SKILLS)]
+    # Repeated and blank names are dropped, so they do not count
+    assert save(api, alice, **{field: [*names, " Skill 0 ", "Skill 1", "", "  "]}).status_code == 200
+    response = save(api, alice, **{field: [*names, "One more"]})
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["msg"] == f"You can list at most 50 skills to {kind}"
+    assert api.get("/api/profile", headers=alice.headers).json()[field] == names
+
+
+def test_the_profile_page_checks_the_same_limits(api):
+    script = api.get("/static/profile-setup.js").text
+    assert f"const MAX_BIO_LENGTH = {main.MAX_BIO_LENGTH};" in script
+    assert f"const MAX_SKILLS = {main.MAX_SKILLS};" in script
+
+
+def test_a_skill_list_as_long_as_a_request_body_allows_is_refused_unsaved(api, fake, alice):
+    # Such a list once took the server many seconds to check, and every other
+    # request waited meanwhile
+    names = [str(number) for number in range(28_000)]
+    body = json.dumps({"teach_skills": names}).encode()
+    assert main.MAX_BODY_SIZE - 32_000 < len(body) <= main.MAX_BODY_SIZE
+    response = save_raw(api, alice, body)
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["msg"] == "You can list at most 50 skills to teach"
+    assert fake.rows("skills") == []
+
+
+def test_the_largest_profile_fits_in_a_request_body(api, alice):
+    # Every character is sent as an escaped pair of surrogates, the longest way
+    # that JSON can write a character
+    profile = {"bio": "\N{GRINNING FACE}" * main.MAX_BIO_LENGTH,
+               "teach_skills": [chr(0x1F600 + number) * main.MAX_SKILL_LENGTH for number in range(main.MAX_SKILLS)],
+               "learn_skills": [chr(0x1F680 + number) * main.MAX_SKILL_LENGTH for number in range(main.MAX_SKILLS)]}
+    body = json.dumps(profile).encode()
+    assert len(body) <= main.MAX_BODY_SIZE
+    assert save_raw(api, alice, body).status_code == 200
+    saved = api.get("/api/profile", headers=alice.headers).json()
+    assert {field: saved[field] for field in profile} == profile
+
+
+def test_profiles_saved_before_the_limits_still_load(api, alice, bob):
+    bio = "x" * (main.MAX_BIO_LENGTH * 5)
+    names = [f"Skill {number}" for number in range(main.MAX_SKILLS + 10)]
+    save_profile(bob.id, bio, teach_skills=names, learn_skills=names[::-1])
+    profile = api.get("/api/profile", headers=bob.headers).json()
+    assert (profile["bio"], profile["teach_skills"], profile["learn_skills"]) == (bio, names, names[::-1])
+    card = api.get("/api/swipe", headers=alice.headers).json()
+    assert (card["username"], card["bio"], card["teach_skills"]) == ("bob", bio, names)
 
 
 def test_a_skill_can_be_both_taught_and_learned(api, alice):

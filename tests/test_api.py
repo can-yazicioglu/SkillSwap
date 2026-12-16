@@ -1,5 +1,6 @@
-"""Authentication, configuration, pages, error responses and requests served at the same time."""
+"""Authentication, configuration, pages, error responses, request body limits and requests served at the same time."""
 import asyncio
+import json
 import os
 import socket
 import ssl
@@ -7,10 +8,12 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 import pytest
 
+import main
 from test_messages import match
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -115,6 +118,87 @@ def test_pages_load_while_an_api_request_waits_for_the_database(api, fake, run_a
     assert finished == ["page", "api"]
     assert page.status_code == 200
     assert response.status_code == 200
+
+
+def padded(body, size):
+    """The body as JSON of exactly size bytes, filled out with a field that the API ignores."""
+    start = json.dumps({**body, "padding": ""}).encode()
+    return start[:-2] + b"x" * (size - len(start)) + start[-2:]
+
+
+@pytest.mark.parametrize("path", ["/api/profile", "/api/swipe", "/api/chat"])
+def test_request_bodies_have_a_size_limit(api, fake, alice, bob, carol, path):
+    match(api, alice, bob)
+    body = {"/api/profile": {"bio": "Hello"}, "/api/swipe": {"swiped_id": carol.id, "direction": "like"},
+            "/api/chat": {"receiver_username": "bob", "content": "Hello"}}[path]
+    headers = {**alice.headers, "Content-Type": "application/json"}
+    swipes = fake.rows("swipes")
+
+    response = api.post(path, headers=headers, content=padded(body, main.MAX_BODY_SIZE + 1))
+    assert response.status_code == 413
+    assert fake.rows("profiles", id=alice.id)[0]["bio"] == ""
+    assert fake.rows("swipes") == swipes
+    assert fake.rows("messages") == []
+
+    response = api.post(path, headers=headers, content=padded(body, main.MAX_BODY_SIZE))
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/api/profile", "/api/swipe", "/api/chat"])
+def test_a_body_over_the_size_limit_is_refused_before_the_sign_in(api, path):
+    response = api.post(path, headers={"Content-Type": "application/json"},
+                        content=padded({}, main.MAX_BODY_SIZE + 1))
+    assert response.status_code == 413
+
+
+def test_a_route_that_reads_no_body_does_not_run_for_one_over_the_size_limit(api, fake, alice, bob):
+    match(api, alice, bob)
+    unmatch = {"params": {"username": "bob"}, "headers": alice.headers}
+    response = api.request("DELETE", "/api/matches", content=b"x" * (main.MAX_BODY_SIZE + 1), **unmatch)
+    assert response.status_code == 413
+    assert len(fake.rows("matches")) == 1
+
+    response = api.request("DELETE", "/api/matches", content=b"x" * main.MAX_BODY_SIZE, **unmatch)
+    assert response.status_code == 200
+    assert fake.rows("matches") == []
+
+
+def status_line(server, request):
+    """Sends the request as written and gives the first line of the answer.
+
+    The connection stays open meanwhile, so a server that waits for the rest
+    of a body gives no answer.
+    """
+    address = urlparse(server)
+    answer = b""
+    with socket.create_connection((address.hostname, address.port), timeout=5) as connection:
+        connection.sendall(request)
+        while b"\r\n" not in answer:
+            try:
+                data = connection.recv(4096)
+            except TimeoutError:
+                pytest.fail("no answer within 5 seconds")
+            if not data:
+                break
+            answer += data
+    return answer.split(b"\r\n")[0]
+
+
+def test_a_body_declared_over_the_size_limit_is_refused_unread(server):
+    # The client announces a body of 50 MB, sends none of it and has no token.
+    # The server answers without waiting for the body.
+    request = (b"POST /api/profile HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+               b"Content-Length: 50000000\r\n\r\n")
+    assert status_line(server, request).startswith(b"HTTP/1.1 413 ")
+
+
+def test_a_body_of_unknown_size_is_refused_once_it_passes_the_size_limit(server):
+    # A body sent in chunks has no size up front. This one passes the limit by
+    # one byte, and the client leaves it unfinished.
+    size = main.MAX_BODY_SIZE + 1
+    request = (b"POST /api/profile HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+               b"Transfer-Encoding: chunked\r\n\r\n" + b"%x\r\n" % size + b"x" * size)
+    assert status_line(server, request).startswith(b"HTTP/1.1 413 ")
 
 
 TWO_SUPABASE_REQUESTS = """

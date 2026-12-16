@@ -13,8 +13,8 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
-from pydantic import AfterValidator, BaseModel, field_validator
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from pydantic import AfterValidator, BaseModel, ValidationInfo, field_validator
 from pydantic_core import PydanticCustomError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from supabase import AuthRetryableError
@@ -30,8 +30,39 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "frontend" / "static"
 TEMPLATES_DIR = BASE_DIR / "frontend" / "templates"
 
-app = FastAPI()
+# FastAPI reads a request body in full before any check, the sign-in
+# included, so a client could have the server hold a body of any size in
+# memory. A body larger than this is refused with 413 as soon as its
+# Content-Length or the part read so far shows it, and none of the rest is
+# kept. The largest profile that the limits below allow needs about half of
+# it, even written in the longest form that JSON has.
+MAX_BODY_SIZE = 256 * 1024
+
+app = FastAPI(max_body_size=MAX_BODY_SIZE)
 security = HTTPBearer()
+
+
+class RefuseDeclaredLargeBodies:
+    """Answers 413 before any route runs when a request declares a body over MAX_BODY_SIZE.
+
+    FastAPI's own limit refuses such a body when a route reads it. A route
+    that reads no body, such as an unmatch, would otherwise run first and
+    only then have its answer replaced by the 413.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            declared = dict(scope["headers"]).get(b"content-length", b"")
+            if declared.isdigit() and int(declared) > MAX_BODY_SIZE:
+                await PlainTextResponse("Content Too Large", status_code=413)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(RefuseDeclaredLargeBodies)
 
 
 def storable_text(text: str) -> str:
@@ -54,6 +85,15 @@ Text = Annotated[str, AfterValidator(storable_text)]
 # index on skills.name, since PostgreSQL cannot index an entry over 2,704 bytes.
 MAX_SKILL_LENGTH = 100
 
+# A swipe card shows the bio in full, and the chat shows each message in full,
+# so both have a limit.
+MAX_BIO_LENGTH = 1000
+MAX_MESSAGE_LENGTH = 2000
+
+# Saving a profile takes database requests for each skill, so each list has a
+# limit. Repeated and blank names do not count, since they are dropped.
+MAX_SKILLS = 50
+
 # Message ids are PostgreSQL bigints. A larger number would make the query fail.
 MAX_MESSAGE_ID = 2**63 - 1
 
@@ -63,19 +103,32 @@ class ProfileUpdate(BaseModel):
     teach_skills: list[Text] = []
     learn_skills: list[Text] = []
 
+    @field_validator("bio")
+    @classmethod
+    def bio_not_too_long(cls, bio: str | None) -> str | None:
+        if bio is not None and len(bio) > MAX_BIO_LENGTH:
+            raise PydanticCustomError("bio_too_long", f"A bio can have at most {MAX_BIO_LENGTH:,} characters")
+        return bio
+
     @field_validator("teach_skills", "learn_skills")
     @classmethod
-    def clean_skills(cls, skills: list[str]) -> list[str]:
+    def clean_skills(cls, skills: list[str], info: ValidationInfo) -> list[str]:
         """Trims each skill name and drops blank and repeated ones, keeping their order."""
-        cleaned = []
+        # A dict keeps the order and finds a repeated name at once, however
+        # long the list that was sent
+        cleaned = {}
         for skill in skills:
             name = skill.strip()
             if len(name) > MAX_SKILL_LENGTH:
                 raise PydanticCustomError(
                     "skill_too_long", f"A skill name can have at most {MAX_SKILL_LENGTH} characters")
             if name and name not in cleaned:
-                cleaned.append(name)
-        return cleaned
+                if len(cleaned) == MAX_SKILLS:
+                    kind = "teach" if info.field_name == "teach_skills" else "learn"
+                    raise PydanticCustomError(
+                        "too_many_skills", f"You can list at most {MAX_SKILLS} skills to {kind}")
+                cleaned[name] = None
+        return list(cleaned)
 
 
 class SwipeRequest(BaseModel):
@@ -89,9 +142,13 @@ class MessageRequest(BaseModel):
 
     @field_validator("content")
     @classmethod
-    def content_not_blank(cls, content: str) -> str:
+    def check_content(cls, content: str) -> str:
+        """Refuses a message without text and one over MAX_MESSAGE_LENGTH characters."""
         if not content.strip():
             raise PydanticCustomError("blank_message", "A message needs some text")
+        if len(content) > MAX_MESSAGE_LENGTH:
+            raise PydanticCustomError(
+                "message_too_long", f"A message can have at most {MAX_MESSAGE_LENGTH:,} characters")
         return content
 
 
