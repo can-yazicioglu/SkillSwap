@@ -1722,3 +1722,98 @@ def test_profile_setup_keeps_to_the_limits(fake, open_page, alice):
     expect(page).to_have_url(re.compile(r"/swipe$"))
     profile = get_profile(alice.id)
     assert (profile["bio"], profile["teach_skills"], profile["learn_skills"]) == (emoji, teach, learn[:-1])
+
+
+# Long words, such as links, break inside their boxes rather than widening the page
+LONG_WORD = "https://example.com/" + "a" * 280
+PHONE_AND_DESKTOP = [{"width": 390, "height": 844}, {"width": 1280, "height": 800}]
+
+
+def overflowing(page, *selectors):
+    """What on the page is wider than the window, or than its own box"""
+    page.evaluate("() => Promise.all(document.getAnimations().map((animation) => animation.finished))")
+    return page.evaluate("""(selectors) => {
+        const found = [];
+        const width = document.documentElement.clientWidth;
+        if (document.documentElement.scrollWidth > width) {
+            found.push(`the page is ${document.documentElement.scrollWidth}px wide`);
+        }
+        for (const selector of selectors) {
+            const elements = document.querySelectorAll(selector);
+            if (elements.length === 0) found.push(`no ${selector}`);
+            for (const element of elements) {
+                const box = element.getBoundingClientRect();
+                if (element.scrollWidth > element.clientWidth + 1 || box.left < -1 || box.right > width + 1) {
+                    found.push(`${selector}: ${Math.round(box.left)} to ${Math.round(box.right)}px`);
+                }
+            }
+        }
+        return found;
+    }""", selectors)
+
+
+@pytest.mark.parametrize("size", PHONE_AND_DESKTOP)
+def test_long_words_wrap_on_profiles_and_cards(fake, open_page, alice, size):
+    name = "y" * 60
+    other = fake.add_user("z" * 60 + "@example.com", name)
+    skill = "s" * main.MAX_SKILL_LENGTH
+    save_profile(other.id, f"My site: {LONG_WORD}", teach_skills=[skill, "Go"], learn_skills=["Guitar"])
+    save_profile(alice.id, "Hi", teach_skills=["Guitar"], learn_skills=[skill])
+    like(fake, other, alice)
+
+    for path, ready, selectors in [
+            ("/profile", "#bio", ["#username", "#email", "#bio", ".skill-tag"]),
+            ("/profile-setup", "#teach-skills-container .skill-tag", [".skill-tag"])]:
+        page = open_page(other, path)
+        page.set_viewport_size(size)
+        expect(page.locator(ready).first).not_to_be_empty()
+        assert overflowing(page, *selectors) == [], path
+
+    page = open_page(alice, "/swipe")
+    page.set_viewport_size(size)
+    expect(page.locator("#profile-name")).to_have_text(name)
+    expect(page.locator("#profile-fit")).to_have_text(f"Can teach you {skill}, and wants to learn Guitar from you")
+    assert overflowing(page, "#profile-name", "#profile-bio", "#profile-fit", ".skill-tag") == []
+    page.click("#btn-like")
+    expect(page.locator("#match-desc")).to_have_text(f"You and {name} can now message each other")
+    assert overflowing(page, "#match-desc") == []
+
+
+@pytest.mark.parametrize("size", PHONE_AND_DESKTOP)
+def test_long_words_wrap_in_the_chat(fake, open_page, alice, size):
+    name = "y" * 60
+    other = fake.add_user("other@example.com", name)
+    matched(fake, alice, other)
+    message(fake, other, alice, LONG_WORD)
+    message(fake, alice, other, f"Mine is {LONG_WORD}")
+    page = open_chat(open_page, alice, name)
+    page.set_viewport_size(size)
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text([LONG_WORD, f"Mine is {LONG_WORD}"])
+    assert overflowing(page, BUBBLES) == []
+
+    unmatch_button(page, name).click()
+    confirm_unmatch(page, name)
+    expect(page.locator(STATUS)).to_have_text(f"You unmatched {name}.")
+    assert overflowing(page, STATUS) == []
+
+
+@pytest.mark.parametrize("size", PHONE_AND_DESKTOP)
+def test_long_words_wrap_in_notices(fake, open_page, alice, size):
+    name = "y" * 60
+    matched(fake, alice, fake.add_user("other@example.com", name))
+    # With the page's clock stopped, the toast stays until it is measured
+    page = open_page(alice, "/matches", before_load=lambda page: page.clock.pause_at(CLOCK_START))
+    page.set_viewport_size(size)
+    unmatch_button(page, name).click()
+    confirm_unmatch(page, name)
+    expect(page.locator(".alert-success")).to_have_text(f"You unmatched {name}.")
+    assert overflowing(page, ".alert-toast") == []
+
+    page = open_form(open_page, "/signup")
+    page.set_viewport_size(size)
+    page.evaluate("window.supabaseStubSignUp = {}")
+    email = "z" * 60 + "@example.com"
+    fill_signup(page, "Newcomer", email=email)
+    page.click(SIGNUP_BUTTON)
+    expect(page.locator("#signup-confirm")).to_contain_text(email)
+    assert overflowing(page, ".form-notice") == []

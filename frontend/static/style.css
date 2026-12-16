@@ -385,6 +385,14 @@ textarea.form-input {
   box-shadow: inset 0 0 0 2px currentColor;
 }
 
+/* Text that people write, such as a link in a bio, a long skill name or a
+   long username, can hold a word wider than its box. Such a word breaks at
+   the edge of the box rather than making the page wider than the screen. */
+#profile-name, #profile-bio, #profile-fit, #match-desc, #username, #email, #bio,
+.skill-tag, .message-sent, .message-received, .chat-status, .form-notice, .alert-toast {
+  overflow-wrap: anywhere;
+}
+
 /* --- Avatar Component --- */
 .avatar {
   width: 50px;
