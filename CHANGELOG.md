@@ -25,6 +25,8 @@
 - The matches page lists the newest match first. Before, it had no set order.
 - On the matches page each name is a link to the chat, so the chat can also be opened with the keyboard, and screen readers no longer read the two letters in the avatar before each name.
 - Error toasts have the alert role, so screen readers read them as soon as they appear, on every page.
+- Bios can have at most 1,000 characters, messages 2,000 and each skill list 50 skills. The API answers a request over one of these limits with a 422 response that names it. The profile page says next to the bio when it is too long and by how much, and says so when a 51st skill is added. Profiles and messages saved before still load, and a profile over a limit saves again once it is within them.
+- Request bodies can be at most 256 KiB. A request that declares a larger body gets a 413 response before any route runs, and a route that reads a body sent in chunks answers 413 once it passes the limit. The pages show this as "This is too long to send. Shorten it and try again."
 
 ### Fixed
 
@@ -55,3 +57,6 @@
 - The signup form showed the error for a short username under the password field and submitted anyway.
 - Some API errors were shown as "[object Object]" or as a JSON parsing error.
 - The app only started when run from the repository folder.
+- The server read a request body of any size into memory before it checked anything, the sign-in included. In a local test a 100 MB body without a token raised the server's peak memory from 67 MB to 354 MB before it got a 401 response, and a client that announced a 50 MB body without sending it kept the server waiting. A body over the limit is now refused at once when its declared size shows it, and after 256 KiB when it comes in chunks. In the same test the peak memory now stays at 68 MB.
+- A profile save with tens of thousands of skill names held up the whole server. Checking the names for repeats took time that grew with the square of their number, about 6 seconds for 40,000 names, and every other request and page waited meanwhile. The save then went on to make at least two database requests for each name. Repeated names are now found at once, and a list stops at 50 skills.
+- Long words, such as links, in bios, skill names and usernames made pages wider than the screen, and in chat messages and notices they ran out of their boxes. A 300 character link in a bio made the profile and swipe pages about 2,700 pixels wide on a 390 pixel phone screen. Such words now break at the edge of their box.
