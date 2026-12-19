@@ -238,4 +238,4 @@ function reportUser(username, consequence) {
   });
 }
 
-export { MAX_REPORT_DETAILS_LENGTH, reportUser };
+export { MAX_REPORT_DETAILS_LENGTH, ignoreNextSecondClick, reportUser };

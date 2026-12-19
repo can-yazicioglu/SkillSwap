@@ -1,5 +1,5 @@
 import { api, requireLogin } from './app.js';
-import { reportUser } from './report.js';
+import { ignoreNextSecondClick, reportUser } from './report.js';
 import { focusUnlessMoved } from './unmatch.js';
 
 await requireLogin();
@@ -183,8 +183,10 @@ function handleLike() {
   }, 300);
 }
 
-// The like was saved before the popup opened, so this only closes it
+// The like was saved before the popup opened, so this only closes it. The
+// second click of a double click on Keep swiping would land on Like or Pass.
 function closeMatchPopup() {
+  ignoreNextSecondClick();
   matchOverlay.classList.remove("show");
 }
 

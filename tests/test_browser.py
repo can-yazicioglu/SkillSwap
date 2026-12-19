@@ -173,6 +173,26 @@ def test_keep_swiping_closes_the_match_popup_without_another_swipe(fake, open_pa
     assert len(fake.rows("matches")) == 1
 
 
+def test_the_second_click_of_a_double_click_on_keep_swiping_does_nothing(fake, open_page, alice, bob, carol):
+    like(fake, bob, alice)
+    page = open_swipe_on(open_page, alice, bob)
+    page.click("#btn-like")
+    expect(page.locator("#match-overlay")).to_be_visible()
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    # The first click of a double click on Keep swiping closes the popup, and
+    # the second one lands on Pass behind it, as it can on a phone
+    page.click("#btn-keep-swiping")
+    expect(page.locator("#match-overlay")).to_be_hidden()
+    second_click(page, page.locator("#btn-pass"))
+    page.wait_for_timeout(600)
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    assert fake.rows("swipes", swiper_id=alice.id, swiped_id=carol.id) == []
+    # Only that click does nothing
+    page.click("#btn-pass")
+    expect(page.locator("#swipe-card")).to_contain_text("No more profiles for now")
+    assert [row["direction"] for row in fake.rows("swipes", swiper_id=alice.id, swiped_id=carol.id)] == ["pass"]
+
+
 def test_a_double_click_saves_one_swipe(fake, open_page, alice, bob, carol):
     # Without skills that fit, the queue goes in id order
     first, second = sorted([bob, carol], key=lambda user: user.id)
