@@ -13,6 +13,7 @@
 - `POST /api/chat` returns the saved message in a new `message` field, in the same form as `GET /api/chat` returns messages.
 - The chat says when a conversation has no messages yet, and why it cannot be used when the other user is not found or the session has ended.
 - Unmatching. The matches page and the chat have an Unmatch button, which asks for confirmation in a dialog. The match then ends for both people and their chat closes for both. Both have already swiped on each other, so neither appears in the other's swipe queue again and they cannot match again. Their messages stay in the database, but neither can read them. A chat that is open on the other side stops at its next check and says why. The new `DELETE /api/matches?username=` route ends a match, and answers 404 when the user is unknown or the two are not matched.
+- Reporting. The swipe card and the chat have a Report button, which asks in a dialog for one of five reasons, spam or scam, harassment or hate, inappropriate content, a fake profile or something else, and for optional details of up to 1,000 characters. Reports are saved in a new `reports` table for the people who run the app to review, and the person reported is not told about them. A report counts as a pass and ends a match between the two, so they cannot match again. A trigger saves the pass and ends the match in the same transaction as the report. A chat that closed because the match ended keeps its Report button. When a report cannot be sent or gets no answer within 15 seconds, the dialog says why and keeps what was chosen and written. The new `POST /api/reports` route saves a report, and answers 409 when the user has reported this person before. To add reporting to an existing project, run the part of `schema.sql` from the "Create a match when a like is reciprocated" heading to the end of the file in the SQL editor. That part also brings the match trigger up to date, since its lock keeps a like and a report saved at the same moment from matching the two.
 
 ### Changed
 
@@ -46,6 +47,7 @@
 - After a match, Keep Swiping sent an empty swipe and showed an error, and Send a Message opened the chat page without the matched user, so it could not load.
 - The match popup opened before the like was saved, so a like that failed could still announce a match.
 - A double click on Like or Pass sent the swipe twice, and the second one showed an error. A click before the first profile appeared sent a swipe without a user.
+- The second click of a double click on Keep swiping, in the popup after a match, could land on Pass or Like and swipe on the next person before the user had seen them.
 - A swipe saved without a user, which the old API allowed, broke the swipe queue for that user. The queue now ignores such swipes.
 - When the next profile could not be loaded, the card kept showing "Loading..." with no message. It now shows the error.
 - A like sent after the session had ended could open the match popup while the page went to the login page.

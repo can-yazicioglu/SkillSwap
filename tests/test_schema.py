@@ -107,6 +107,12 @@ def upgrade_part():
     return schema[schema.index(f"-- {UPGRADE_HEADING}\n"):]
 
 
+def test_the_readme_and_changelog_name_the_heading_where_the_upgrade_starts():
+    assert f"-- {UPGRADE_HEADING}\n" in (ROOT / "schema.sql").read_text()
+    for document in ("README.md", "CHANGELOG.md"):
+        assert f'from the "{UPGRADE_HEADING}" heading to the end' in (ROOT / document).read_text()
+
+
 def load_schema_with_alice_and_bob(database, setup="new"):
     """Loads schema.sql and adds two users, Alice and Bob.
 
