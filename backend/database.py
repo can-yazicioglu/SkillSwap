@@ -46,6 +46,14 @@ class AlreadySwipedError(Exception):
     """The user has already swiped on this person."""
 
 
+class AlreadyReportedError(Exception):
+    """The user has already reported this person."""
+
+
+class OwnProfileError(ValueError):
+    """A request names the user's own profile where it needs someone else's."""
+
+
 def find_profile(column: str, value: str):
     """Returns the profile row whose column equals value, or raises NotFoundError."""
     result = supabase.table("profiles").select("*").eq(column, value).maybe_single().execute()
@@ -273,6 +281,36 @@ def unmatch(user_id: str, other_username: str) -> bool:
     other_id = find_profile("username", other_username)["id"]
     ended = supabase.table("matches").delete().or_(match_between(user_id, other_id)).execute()
     return len(ended.data) > 0
+
+
+def report_user(reporter_id: str, reported_username: str, reason: str, details: str) -> None:
+    """Saves a report about the user with this username.
+
+    The handle_new_report trigger in schema.sql then makes the reporter's swipe
+    on that user a pass and ends a match between them, in the same transaction
+    as the report, so the two cannot match again. Raises OwnProfileError when
+    the username is the reporter's own and AlreadyReportedError when the
+    reporter has reported this user before.
+    """
+    reported_id = find_profile("username", reported_username)["id"]
+    if reported_id == reporter_id:
+        raise OwnProfileError(reported_username)
+    try:
+        supabase.table("reports").insert({
+            "reporter_id": reporter_id,
+            "reported_id": reported_id,
+            "reason": reason,
+            "details": details
+        }).execute()
+    except APIError as error:
+        if error.code == UNIQUE_VIOLATION:
+            raise AlreadyReportedError(reported_username) from error
+        if error.code == FOREIGN_KEY_VIOLATION:
+            # The message names the constraint, which tells whose profile is missing
+            if "reports_reporter_id_fkey" in (error.message or ""):
+                raise NoProfileError(reporter_id) from error
+            raise NotFoundError(reported_username) from error
+        raise
 
 
 def get_matches(user_id: str):

@@ -138,4 +138,72 @@ alter table swipes enable row level security;
 alter table matches enable row level security;
 alter table messages enable row level security;
 
+-- ------------------------------------------------------------
+-- Reports
+-- Users can report other users, for the people who run the app
+-- to review in the Supabase dashboard. A project made with an
+-- older version of this file gets reports when the part from
+-- the "Create a match when a like is reciprocated" heading to
+-- the end of the file is run in the SQL editor. That part also
+-- brings the match trigger up to date, since older versions of
+-- it lack the lock that the report trigger relies on.
+-- ------------------------------------------------------------
+create table if not exists reports (
+    id bigint generated always as identity primary key,
+    -- A report stays when the account that sent it is deleted
+    reporter_id uuid references profiles(id) on delete set null,
+    reported_id uuid not null references profiles(id) on delete cascade,
+    reason text not null check (reason in ('spam', 'harassment', 'inappropriate', 'fake_profile', 'other')),
+    details text not null default '',
+    created_at timestamptz not null default now(),
+    unique (reporter_id, reported_id),
+    check (reporter_id <> reported_id)
+);
+
+create index if not exists reports_reported_id_idx on reports (reported_id);
+
+comment on table reports is 'Reports that users send about other users from the swipe card or a chat. '
+    'The reported user is not told about them.';
+
+alter table reports enable row level security;
+
+-- A report also makes the reporter's swipe on the reported user a pass and
+-- ends a match between them, in the same transaction as the report. The swipe
+-- queue then never shows the reported user to the reporter again, and since a
+-- match needs a like from each, the two cannot match again.
+create or replace function public.handle_new_report()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+begin
+    -- A report saved by hand without a reporter has no swipe to change
+    if new.reporter_id is null then
+        return new;
+    end if;
+    insert into public.swipes (swiper_id, swiped_id, direction)
+    values (new.reporter_id, new.reported_id, 'pass')
+    on conflict (swiper_id, swiped_id) do update set direction = 'pass';
+    -- The lock that handle_new_swipe takes for the pair. A like saved at the
+    -- same moment either took it first, and the delete below then waits until
+    -- that like has committed and sees its match, or it waits until this
+    -- report has committed and then sees the pass. The pass is saved before
+    -- the lock is taken: a like that the reporter saves at the same moment
+    -- holds its new swipe while it waits for the lock, and the pass waits for
+    -- that swipe, so taking the lock first could make each wait for the other.
+    perform pg_advisory_xact_lock(hashtextextended(
+        'skillswap match ' || least(new.reporter_id, new.reported_id)::text
+        || ' ' || greatest(new.reporter_id, new.reported_id)::text, 0));
+    delete from public.matches
+    where (user1_id = new.reporter_id and user2_id = new.reported_id)
+       or (user1_id = new.reported_id and user2_id = new.reporter_id);
+    return new;
+end;
+$$;
+
+drop trigger if exists on_report_created on public.reports;
+create trigger on_report_created
+    after insert on public.reports
+    for each row execute function public.handle_new_report();
+
 notify pgrst, 'reload schema';

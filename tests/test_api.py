@@ -19,7 +19,7 @@ from test_messages import match
 ROOT = Path(__file__).resolve().parent.parent
 API_ROUTES = [("get", "/api/profile"), ("post", "/api/profile"), ("get", "/api/swipe"), ("post", "/api/swipe"),
               ("get", "/api/matches"), ("delete", "/api/matches?username=bob"), ("get", "/api/chat?username=bob"),
-              ("post", "/api/chat")]
+              ("post", "/api/chat"), ("post", "/api/reports")]
 PAGES = {
     "/": "SkillSwap",
     "/login": "Login - SkillSwap",
@@ -89,7 +89,8 @@ def test_pages_load_while_an_api_request_waits_for_the_database(api, fake, run_a
                                                                 method, path):
     match(api, alice, bob)
     bodies = {"/api/profile": {"bio": "Hello"}, "/api/swipe": {"swiped_id": carol.id, "direction": "like"},
-              "/api/chat": {"receiver_username": "bob", "content": "Hello"}}
+              "/api/chat": {"receiver_username": "bob", "content": "Hello"},
+              "/api/reports": {"username": "bob", "reason": "spam"}}
     body = bodies[path] if method == "post" else None
     waiting = threading.Event()
     go_on = threading.Event()
@@ -126,11 +127,12 @@ def padded(body, size):
     return start[:-2] + b"x" * (size - len(start)) + start[-2:]
 
 
-@pytest.mark.parametrize("path", ["/api/profile", "/api/swipe", "/api/chat"])
+@pytest.mark.parametrize("path", ["/api/profile", "/api/swipe", "/api/chat", "/api/reports"])
 def test_request_bodies_have_a_size_limit(api, fake, alice, bob, carol, path):
     match(api, alice, bob)
     body = {"/api/profile": {"bio": "Hello"}, "/api/swipe": {"swiped_id": carol.id, "direction": "like"},
-            "/api/chat": {"receiver_username": "bob", "content": "Hello"}}[path]
+            "/api/chat": {"receiver_username": "bob", "content": "Hello"},
+            "/api/reports": {"username": "bob", "reason": "spam"}}[path]
     headers = {**alice.headers, "Content-Type": "application/json"}
     swipes = fake.rows("swipes")
 
@@ -139,12 +141,13 @@ def test_request_bodies_have_a_size_limit(api, fake, alice, bob, carol, path):
     assert fake.rows("profiles", id=alice.id)[0]["bio"] == ""
     assert fake.rows("swipes") == swipes
     assert fake.rows("messages") == []
+    assert fake.rows("reports") == []
 
     response = api.post(path, headers=headers, content=padded(body, main.MAX_BODY_SIZE))
     assert response.status_code == 200
 
 
-@pytest.mark.parametrize("path", ["/api/profile", "/api/swipe", "/api/chat"])
+@pytest.mark.parametrize("path", ["/api/profile", "/api/swipe", "/api/chat", "/api/reports"])
 def test_a_body_over_the_size_limit_is_refused_before_the_sign_in(api, path):
     response = api.post(path, headers={"Content-Type": "application/json"},
                         content=padded({}, main.MAX_BODY_SIZE + 1))
@@ -300,6 +303,7 @@ def test_unknown_api_routes_and_files_keep_a_json_404(api, path):
     ("/api/profile", '{"bio": Infinity}'),
     ("/api/profile", '{"teach_skills": [-Infinity]}'),
     ("/api/chat", '{"receiver_username": "bob", "content": NaN}'),
+    ("/api/reports", '{"username": "bob", "reason": "spam", "details": -Infinity}'),
 ])
 def test_numbers_that_json_cannot_hold_get_a_422(api, alice, path, body):
     # Python reads NaN and Infinity in a request body, but cannot send them back as JSON

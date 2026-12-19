@@ -20,8 +20,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from supabase import AuthRetryableError
 
 from backend.database import supabase, get_profile, save_profile, get_next_swipe, record_swipe, get_matches, get_messages, save_message
-from backend.database import unmatch
-from backend.database import AlreadySwipedError, NoProfileError, NotFoundError
+from backend.database import report_user, unmatch
+from backend.database import AlreadyReportedError, AlreadySwipedError, NoProfileError, NotFoundError
+from backend.database import OwnProfileError
 
 load_dotenv()
 
@@ -94,6 +95,11 @@ MAX_MESSAGE_LENGTH = 2000
 # limit. Repeated and blank names do not count, since they are dropped.
 MAX_SKILLS = 50
 
+# What a report can say about the user it is about, in the reason column of the
+# reports table. Its details are optional and have a limit, like a bio.
+REPORT_REASONS = Literal["spam", "harassment", "inappropriate", "fake_profile", "other"]
+MAX_REPORT_DETAILS_LENGTH = 1000
+
 # Message ids are PostgreSQL bigints. A larger number would make the query fail.
 MAX_MESSAGE_ID = 2**63 - 1
 
@@ -150,6 +156,20 @@ class MessageRequest(BaseModel):
             raise PydanticCustomError(
                 "message_too_long", f"A message can have at most {MAX_MESSAGE_LENGTH:,} characters")
         return content
+
+
+class ReportRequest(BaseModel):
+    username: Text
+    reason: REPORT_REASONS
+    details: Text = ""
+
+    @field_validator("details")
+    @classmethod
+    def details_not_too_long(cls, details: str) -> str:
+        if len(details) > MAX_REPORT_DETAILS_LENGTH:
+            raise PydanticCustomError("details_too_long",
+                                      f"Report details can have at most {MAX_REPORT_DETAILS_LENGTH:,} characters")
+        return details
 
 
 def supabase_auth_failed(error: Exception) -> bool:
@@ -253,6 +273,27 @@ def api_unmatch(username: Text, user = Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="User not found") from None
     if not ended:
         raise HTTPException(status_code=404, detail="You are not matched with this user")
+    return { "success": True }
+
+
+@app.post("/api/reports")
+def api_report_user(data: ReportRequest, user = Depends(get_current_user)):
+    """Saves a report about another user for the people who run the app.
+
+    The swipe queue then never shows that user to the reporter again, a match
+    between them ends, and they cannot match again. The reported user is not
+    told about the report.
+    """
+    try:
+        report_user(user.user.id, data.username, data.reason, data.details)
+    except OwnProfileError:
+        raise HTTPException(status_code=400, detail="You cannot report yourself") from None
+    except NoProfileError:
+        raise HTTPException(status_code=404, detail="Profile not found") from None
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail="User not found") from None
+    except AlreadyReportedError:
+        raise HTTPException(status_code=409, detail="You have already reported this user") from None
     return { "success": True }
 
 

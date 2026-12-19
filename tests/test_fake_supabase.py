@@ -89,6 +89,23 @@ def test_constraint_errors_use_postgresql_codes(db, fake, alice, bob):
     assert len(fake.rows("swipes")) == 1
 
 
+def test_reports_have_the_constraints_of_schema_sql(db, fake, alice, bob):
+    report = {"reporter_id": alice.id, "reported_id": bob.id, "reason": "spam"}
+    saved = db.table("reports").insert(report).execute().data[0]
+    assert saved["details"] == ""
+    assert saved["created_at"] is not None
+    assert error_code(lambda: db.table("reports").insert(report).execute()) == "23505"
+    assert error_code(lambda: db.table("reports").insert({**report, "reporter_id": bob.id, "reported_id": alice.id,
+                                                         "reason": "rude"}).execute()) == "23514"
+    assert error_code(lambda: db.table("reports").insert({"reporter_id": bob.id, "reason": "spam"})
+                      .execute()) == "23502"
+    with pytest.raises(APIError) as caught:
+        db.table("reports").insert({**report, "reporter_id": bob.id, "reported_id": bob.id}).execute()
+    assert caught.value.code == "23514"
+    assert caught.value.message == 'new row for relation "reports" violates check constraint "reports_check"'
+    assert len(fake.rows("reports")) == 1
+
+
 def test_values_postgresql_cannot_store_are_refused(db, alice):
     skill = db.table("skills").insert({"name": "Go"}).execute().data[0]
     assert error_code(lambda: db.table("skills").insert({"name": "a\x00b"}).execute()) == "22P05"
@@ -101,6 +118,27 @@ def test_returned_like_creates_a_match_like_the_trigger(db, fake, alice, bob):
     db.table("swipes").insert({"swiper_id": bob.id, "swiped_id": alice.id, "direction": "like"}).execute()
     db.table("swipes").insert({"swiper_id": alice.id, "swiped_id": bob.id, "direction": "like"}).execute()
     assert [(m["user1_id"], m["user2_id"]) for m in fake.rows("matches")] == [tuple(sorted([alice.id, bob.id]))]
+
+
+def test_a_report_makes_a_pass_and_ends_a_match_like_the_trigger(db, fake, alice, bob, carol):
+    dan = fake.add_user("dan@example.com", "dan")
+
+    def swipes():
+        return sorted((row["swiper_id"], row["swiped_id"], row["direction"]) for row in fake.rows("swipes"))
+
+    for first, second in ((alice, bob), (bob, alice), (carol, alice)):
+        fake.insert("swipes", {"swiper_id": first.id, "swiped_id": second.id, "direction": "like"})
+    # The likes made the match with the smaller id first, and the schema allows the pair the other way round too
+    fake.insert("matches", {"user1_id": max(alice.id, bob.id), "user2_id": min(alice.id, bob.id)})
+    fake.insert("matches", {"user1_id": dan.id, "user2_id": carol.id})
+    db.table("reports").insert({"reporter_id": alice.id, "reported_id": bob.id, "reason": "spam"}).execute()
+    db.table("reports").insert({"reporter_id": alice.id, "reported_id": carol.id, "reason": "spam"}).execute()
+    assert swipes() == sorted([(alice.id, bob.id, "pass"), (bob.id, alice.id, "like"), (carol.id, alice.id, "like"),
+                               (alice.id, carol.id, "pass")])
+    assert [(m["user1_id"], m["user2_id"]) for m in fake.rows("matches")] == [(dan.id, carol.id)]
+    # A report saved by hand without a reporter changes no swipe
+    fake.insert("reports", {"reporter_id": None, "reported_id": dan.id, "reason": "other"})
+    assert len(fake.rows("swipes")) == 4
 
 
 def test_a_delete_removes_and_returns_only_the_rows_it_selects(db, fake, alice, bob, carol):

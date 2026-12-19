@@ -1,4 +1,6 @@
 import { api, requireLogin } from './app.js';
+import { reportUser } from './report.js';
+import { focusUnlessMoved } from './unmatch.js';
 
 await requireLogin();
 
@@ -20,6 +22,23 @@ const likeBtn = document.getElementById("btn-like");
 const matchOverlay = document.getElementById("match-overlay");
 const matchChatLink = document.getElementById("match-chat-link");
 const keepSwipingBtn = document.getElementById("btn-keep-swiping");
+
+// The Report button on the card and a status that tells screen readers how a
+// report went are made here rather than in swipe.html, so that an older copy
+// of the page works with this script. The status is on the page before it
+// says anything, since screen readers can miss a status that appears with its
+// text.
+const reportBtn = document.createElement("button");
+reportBtn.type = "button";
+reportBtn.className = "report-btn";
+reportBtn.textContent = "Report";
+reportBtn.disabled = true;
+card.append(reportBtn);
+
+const swipeStatus = document.createElement("p");
+swipeStatus.className = "visually-hidden";
+swipeStatus.setAttribute("role", "status");
+card.before(swipeStatus);
 
 // shared marks a skill that fits one of yours
 function createSkillTag(skill, type, shared) {
@@ -55,6 +74,7 @@ function showFit(text) {
 }
 
 async function loadProfile() {
+  reportBtn.disabled = true;
   avatar.textContent = "";
   nameEl.textContent = "Loading...";
   bioEl.textContent = "";
@@ -87,6 +107,9 @@ async function loadProfile() {
   profile.learn_skills.forEach((skill) => {
     learnSkillsContainer.appendChild(createSkillTag(skill, "learn", wantsToLearnFromYou.includes(skill)));
   });
+
+  reportBtn.setAttribute("aria-label", `Report ${profile.username}`);
+  reportBtn.disabled = false;
 }
 
 function showNoMoreProfiles() {
@@ -165,8 +188,29 @@ function closeMatchPopup() {
   matchOverlay.classList.remove("show");
 }
 
+// Asks why the user reports the person on the card and sends the report. The
+// server saves it as a pass too, so the card then shows the next profile.
+async function handleReport(event) {
+  // The second click of a double click can come from one on the dialog,
+  // which has closed under the pointer
+  if (event.detail > 1 || swiping) return;
+  swiping = true;
+  const outcome = await reportUser(currentUsername, "You will not see them in Swipe again.");
+  if (!outcome) {
+    swiping = false;
+    return;
+  }
+  const message = `${outcome} You will not see them in Swipe again.`;
+  swipeStatus.textContent = message;
+  showAlert(message, "success");
+  await showNextProfile();
+  // The focus goes back to the button, which now reports the next person
+  if (reportBtn.isConnected && !reportBtn.disabled) focusUnlessMoved(reportBtn);
+}
+
 passBtn.addEventListener("click", handlePass);
 likeBtn.addEventListener("click", handleLike);
 keepSwipingBtn.addEventListener("click", closeMatchPopup);
+reportBtn.addEventListener("click", handleReport);
 
 await showNextProfile();

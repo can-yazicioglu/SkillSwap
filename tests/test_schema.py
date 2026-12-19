@@ -93,32 +93,125 @@ def like(swiper, swiped):
     return f"insert into swipes (swiper_id, swiped_id, direction) values ('{swiper}', '{swiped}', 'like');\n"
 
 
-def test_two_likes_saved_at_the_same_moment_make_a_match(database, session):
-    # Each like is saved in its own transaction, and neither can see the other
-    # one before it commits. The second like has to wait for the first.
-    for script in (SQL / "supabase_stub.sql", ROOT / "schema.sql"):
+def report(reporter, reported):
+    return f"insert into reports (reporter_id, reported_id, reason) values ('{reporter}', '{reported}', 'spam');\n"
+
+
+# A project that was set up with an older schema.sql gets reports by running
+# the part of schema.sql from this heading to the end of the file
+UPGRADE_HEADING = "Create a match when a like is reciprocated"
+
+
+def upgrade_part():
+    schema = (ROOT / "schema.sql").read_text()
+    return schema[schema.index(f"-- {UPGRADE_HEADING}\n"):]
+
+
+def load_schema_with_alice_and_bob(database, setup="new"):
+    """Loads schema.sql and adds two users, Alice and Bob.
+
+    With setup "upgraded" it loads the schema.sql from before reports, whose
+    match trigger takes no lock, adds the users and then runs the part of
+    schema.sql that such a project runs to get reports, in one piece like the
+    SQL editor does.
+    """
+    schema = SQL / "old_schema.sql" if setup == "upgraded" else ROOT / "schema.sql"
+    for script in (SQL / "supabase_stub.sql", schema):
         result = psql("-f", str(script), database=database)
         assert result.returncode == 0, f"{script.name} failed:\n{result.stdout}{result.stderr}"
     users = psql("-c", f"insert into auth.users (id, email) values ('{ALICE}', 'alice@example.com'), "
                        f"('{BOB}', 'bob@example.com')", database=database)
     assert users.returncode == 0, users.stderr
+    if setup == "upgraded":
+        upgraded = psql("-c", upgrade_part(), database=database)
+        assert upgraded.returncode == 0, upgraded.stderr
 
-    first = session("first like")
-    first.stdin.write("begin;\n" + like(ALICE, BOB))
+
+def save_at_the_same_moment(database, session, first_sql, second_sql):
+    """Runs each piece of SQL in its own transaction, the second while the first has not committed yet."""
+    first = session("first")
+    first.stdin.write("begin;\n" + first_sql)
     first.stdin.flush()
     # It has a transaction id once the insert has run, not just the begin
-    wait_until(lambda: client_is(database, "first like", "state = 'idle in transaction' and backend_xid is not null"),
-               "the first like is saved and not yet committed")
-    second = session("second like")
-    second.stdin.write("begin;\n" + like(BOB, ALICE) + "commit;\n\\q\n")
+    wait_until(lambda: client_is(database, "first", "state = 'idle in transaction' and backend_xid is not null"),
+               "the first transaction has saved its row and not yet committed")
+    second = session("second")
+    second.stdin.write("begin;\n" + second_sql + "commit;\n\\q\n")
     second.stdin.flush()
     wait_until(lambda: second.poll() is not None
-               or client_is(database, "second like", "state = 'active' and wait_event_type = 'Lock'"),
-               "the second like is saved or waits")
+               or client_is(database, "second", "state = 'active' and wait_event_type = 'Lock'"),
+               "the second transaction is saved or waits")
     first_output = first.communicate("commit;\n", timeout=30)
     second_output = second.communicate(timeout=30)
     assert first.returncode == 0, first_output
     assert second.returncode == 0, second_output
 
+
+def test_two_likes_saved_at_the_same_moment_make_a_match(database, session):
+    # Each like is saved in its own transaction, and neither can see the other
+    # one before it commits. The second like has to wait for the first.
+    load_schema_with_alice_and_bob(database)
+    save_at_the_same_moment(database, session, like(ALICE, BOB), like(BOB, ALICE))
     matches = psql("-tA", "-c", "select user1_id, user2_id from matches", database=database)
     assert matches.stdout.split() == [f"{ALICE}|{BOB}"]
+
+
+@pytest.mark.parametrize("setup", ["new", "upgraded"])
+@pytest.mark.parametrize("reporter, other", [(ALICE, BOB), (BOB, ALICE)], ids=["Alice reports", "Bob reports"])
+@pytest.mark.parametrize("report_first", [False, True], ids=["like first", "report first"])
+def test_a_like_saved_at_the_same_moment_as_a_report_makes_no_match(database, session, setup, reporter, other,
+                                                                    report_first):
+    # The reporter liked the other user before. The other user's like and the
+    # report are saved in their own transactions, so that neither sees the
+    # other before it commits. Without a wait, the like could make a match that
+    # the report never sees. Alice's id sorts before Bob's, and the wait must
+    # not depend on which of the two reports.
+    load_schema_with_alice_and_bob(database, setup)
+    liked = psql("-c", like(reporter, other), database=database)
+    assert liked.returncode == 0, liked.stderr
+    first, second = like(other, reporter), report(reporter, other)
+    if report_first:
+        first, second = second, first
+    save_at_the_same_moment(database, session, first, second)
+    swipes = psql("-tA", "-c", "select swiper_id, direction from swipes order by direction", database=database)
+    assert swipes.stdout.split() == [f"{other}|like", f"{reporter}|pass"]
+    counts = psql("-tA", "-c", "select (select count(*) from matches), (select count(*) from reports)",
+                  database=database)
+    assert counts.stdout.split() == ["0|1"]
+
+
+def test_a_report_that_waits_for_the_lock_and_a_like_from_the_reporter_do_not_wait_for_each_other(database, session):
+    # Bob's like of Alice holds the pair's lock until it commits, and Alice
+    # reports Bob at that moment, so her report waits for the lock. Her own
+    # like of Bob, sent from another tab, then waits for the pass that her
+    # report has saved. A report that took the lock before it saved the pass
+    # would let her like save its swipe and then wait for the lock, which her
+    # report would hold while it waited for that swipe.
+    load_schema_with_alice_and_bob(database)
+    his_like = session("his like")
+    his_like.stdin.write("begin;\n" + like(BOB, ALICE))
+    his_like.stdin.flush()
+    wait_until(lambda: client_is(database, "his like", "state = 'idle in transaction' and backend_xid is not null"),
+               "his like is saved and not committed")
+    clients = {}
+    for name, sql in (("her report", report(ALICE, BOB)), ("her like", like(ALICE, BOB))):
+        clients[name] = session(name)
+        # Errors then give their code, which does not depend on the server's language
+        clients[name].stdin.write("\\set VERBOSITY sqlstate\n" + sql + "\\q\n")
+        clients[name].stdin.flush()
+        wait_until(lambda: client_is(database, name, "state = 'active' and wait_event_type = 'Lock'"),
+                   f"{name} waits")
+    his_output = his_like.communicate("commit;\n", timeout=30)
+    report_output = clients["her report"].communicate(timeout=30)
+    like_output = clients["her like"].communicate(timeout=30)
+    assert his_like.returncode == 0, his_output
+    assert clients["her report"].returncode == 0, report_output
+    # Her report has made her swipe on Bob a pass, so her like is one swipe too
+    # many. It fails as a unique violation, 23505, and not as a deadlock, 40P01.
+    assert clients["her like"].returncode != 0
+    assert like_output[1].split()[-2:] == ["ERROR:", "23505"], like_output
+    swipes = psql("-tA", "-c", "select swiper_id, direction from swipes order by direction", database=database)
+    assert swipes.stdout.split() == [f"{BOB}|like", f"{ALICE}|pass"]
+    counts = psql("-tA", "-c", "select (select count(*) from matches), (select count(*) from reports)",
+                  database=database)
+    assert counts.stdout.split() == ["0|1"]

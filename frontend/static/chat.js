@@ -1,4 +1,5 @@
 import { api, requireLogin } from './app.js';
+import { reportUser } from './report.js';
 import { confirmUnmatch, endMatch, focusUnlessMoved } from './unmatch.js';
 
 await requireLogin();
@@ -51,12 +52,14 @@ let loaded = false;
 let stopped = false;
 let checking = false;
 let sending = false;
+let reporting = false;
+let reported = false;
 let failures = 0;
 let timer = null;
 
-// The note in the message list, the status line and the Unmatch button are
-// made here rather than in chat.html, so that an older copy of the page works
-// with this script.
+// The note in the message list, the status line and the Report and Unmatch
+// buttons are made here rather than in chat.html, so that an older copy of the
+// page works with this script.
 const notice = document.createElement('p');
 notice.className = 'chat-notice';
 notice.textContent = 'Loading messages...';
@@ -70,11 +73,21 @@ messageList.after(statusLine);
 
 const chatHeader = chatAvatar.parentElement;
 const backLink = chatHeader.querySelector('a[href="/matches"]');
+const chatActions = document.createElement('div');
+chatActions.className = 'chat-actions';
+// Report waits for the first answer from the server, which tells whether the
+// two are matched, and so what a report changes
+const reportButton = document.createElement('button');
+reportButton.type = 'button';
+reportButton.className = 'report-btn';
+reportButton.textContent = 'Report';
+reportButton.disabled = true;
 const unmatchButton = document.createElement('button');
 unmatchButton.type = 'button';
 unmatchButton.className = 'unmatch-btn';
 unmatchButton.textContent = 'Unmatch';
-chatHeader.append(unmatchButton);
+chatActions.append(reportButton, unmatchButton);
+chatHeader.append(chatActions);
 
 chatAvatar.textContent = otherUsername ? otherUsername.slice(0, 2) : '';
 chatUsername.textContent = otherUsername || 'Chat';
@@ -220,6 +233,7 @@ async function check() {
         showMessages(messages, !loaded);
         if (!loaded) {
             loaded = true;
+            reportButton.disabled = false;
             if (shown.size === 0) notice.textContent = 'No messages yet. Say hello!';
             // Screen readers read each message added from now on, but not the
             // whole conversation on the first load
@@ -233,7 +247,7 @@ async function check() {
         // a username the server cannot read. Timeouts, rate limits and server
         // errors can pass.
         if (error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) {
-            stop(error.message);
+            stop(error.message, { canReport: error.status === 403 });
             return;
         }
         failures += 1;
@@ -247,8 +261,11 @@ async function check() {
     }
 }
 
-// Stops checking and sending, and says why
-function stop(reason, isError = true) {
+// Stops checking and sending, and says why. Once the chat has stopped there is
+// no match left to end, so the Unmatch button goes. The Report button stays
+// when the other user can still be reported, as when the conversation closed
+// because the match ended. The user can then report what they were sent.
+function stop(reason, { isError = true, canReport = false } = {}) {
     stopped = true;
     clearTimeout(timer);
     timer = null;
@@ -256,11 +273,14 @@ function stop(reason, isError = true) {
     setStatus(reason, isError);
     messageInput.disabled = true;
     sendButton.disabled = true;
-    // Once the chat has stopped there is no match left to end
-    if (unmatchButton.contains(document.activeElement)) {
+    const removed = canReport ? [unmatchButton] : [unmatchButton, reportButton];
+    if (removed.some((button) => button.contains(document.activeElement))) {
         backLink?.focus();
     }
-    unmatchButton.remove();
+    for (const button of removed) {
+        button.remove();
+    }
+    if (canReport) reportButton.disabled = false;
 }
 
 async function unmatch(event) {
@@ -277,7 +297,10 @@ async function unmatch(event) {
     if (!confirmed) return;
     unmatchButton.disabled = true;
     try {
-        stop(await endMatch(otherUsername), false);
+        const ended = await endMatch(otherUsername);
+        // A report sent while the unmatch was on its way has ended the match
+        // too, and its status says that the report was sent
+        if (!reported) stop(ended, { isError: false, canReport: true });
     } catch (error) {
         // Unless the chat stopped while the unmatch was on its way, which its status says already
         if (!stopped) {
@@ -289,6 +312,27 @@ async function unmatch(event) {
     }
     // The button is gone and the message field is off
     if (backLink) focusUnlessMoved(backLink);
+}
+
+async function report(event) {
+    // The second click of a double click can come from one on the dialog,
+    // which has closed under the pointer. A report can also still be on its
+    // way after the browser closed its dialog.
+    if (event.detail > 1 || reporting) return;
+    reporting = true;
+    // As far as the page knows, the two are matched while the chat runs
+    const matched = !stopped;
+    const outcome = await reportUser(otherUsername, matched
+        ? 'Your match ends, and you will not see each other in Swipe again.'
+        : 'You will not see them in Swipe again.');
+    reporting = false;
+    if (outcome) {
+        reported = true;
+        stop(matched ? `${outcome} Your match has ended.` : outcome, { isError: false });
+    }
+    // The chat can stop while the dialog is open, for example when the other
+    // user unmatched first, and the button can be gone then
+    if (!reportButton.isConnected && backLink) focusUnlessMoved(backLink);
 }
 
 async function sendMessage() {
@@ -316,7 +360,7 @@ async function sendMessage() {
     } catch (err) {
         if (CONVERSATION_CLOSED.includes(err.status)) {
             // A chat that has stopped already keeps its reason, such as an unmatch
-            if (!stopped) stop(err.message);
+            if (!stopped) stop(err.message, { canReport: err.status === 403 });
         } else {
             showAlert(err.status ? err.message : 'The message could not be sent. Check your connection and try again.', 'error');
         }
@@ -337,6 +381,8 @@ if (!otherUsername) {
     stop('Choose someone to chat with from your matches.');
 } else {
     sendButton.addEventListener('click', sendMessage);
+    reportButton.setAttribute('aria-label', `Report ${otherUsername}`);
+    reportButton.addEventListener('click', report);
     unmatchButton.setAttribute('aria-label', `Unmatch ${otherUsername}`);
     unmatchButton.addEventListener('click', unmatch);
 

@@ -98,7 +98,101 @@ begin
     end;
 end $$;
 
--- Deleting an account removes its profile and everything that refers to it
+-- A report makes its sender's swipe on the reported user a pass and ends a
+-- match between the two. The match of carol and alice is stored with alice
+-- first, the other way round from carol's report about her.
+insert into reports (reporter_id, reported_id, reason)
+values ('00000000-0000-4000-8000-0000000000c3', '00000000-0000-4000-8000-0000000000a1', 'harassment');
+
+do $$
+declare
+    alice constant uuid := '00000000-0000-4000-8000-0000000000a1';
+    carol constant uuid := '00000000-0000-4000-8000-0000000000c3';
+begin
+    assert not exists (select 1 from matches where carol in (user1_id, user2_id)),
+        'a report did not end a match stored with the reported user first';
+    assert (select direction from swipes where swiper_id = carol and swiped_id = alice) = 'pass',
+        'a report did not turn the like of its sender into a pass';
+    assert (select direction from swipes where swiper_id = alice and swiped_id = carol) = 'like',
+        'a report changed the swipe of the user it is about';
+end $$;
+
+-- A report has one of the known reasons, and a user reports someone else, and
+-- each person at most once
+insert into reports (reporter_id, reported_id, reason)
+values ('00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000c3', 'spam');
+
+do $$
+declare
+    alice constant uuid := '00000000-0000-4000-8000-0000000000a1';
+    bob constant uuid := '00000000-0000-4000-8000-0000000000b2';
+    carol constant uuid := '00000000-0000-4000-8000-0000000000c3';
+begin
+    assert (select count(*) from reports where details = '' and created_at is not null) = 2,
+        'a new report does not start with empty details and the time it was sent';
+    assert (select direction from swipes where swiper_id = alice and swiped_id = carol) = 'pass',
+        'a report did not turn the like of its sender into a pass';
+    assert exists (select 1 from matches where user1_id = alice and user2_id = bob),
+        'a report ended a match with someone else';
+    assert obj_description('public.reports'::regclass, 'pg_class') = 'Reports that users send about other users '
+        'from the swipe card or a chat. The reported user is not told about them.',
+        'the reports table does not say what it holds';
+    begin
+        insert into reports (reporter_id, reported_id, reason) values (carol, alice, 'spam');
+        raise exception 'a second report about the same user was accepted';
+    exception when unique_violation then
+        null;
+    end;
+    begin
+        insert into reports (reporter_id, reported_id, reason) values (bob, alice, 'rude');
+        raise exception 'a report reason other than the known ones was accepted';
+    exception when check_violation then
+        null;
+    end;
+    begin
+        insert into reports (reporter_id, reported_id, reason) values (bob, bob, 'spam');
+        raise exception 'a user could report themselves';
+    exception when check_violation then
+        null;
+    end;
+    begin
+        insert into reports (reporter_id, reason) values (bob, 'spam');
+        raise exception 'a report without the user it is about was accepted';
+    exception when not_null_violation then
+        null;
+    end;
+end $$;
+
+-- A report about someone the reporter never swiped on saves a pass, and a
+-- report saved by hand without a reporter changes no swipe
+insert into reports (reporter_id, reported_id, reason) values
+    ('00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-000000000001', 'fake_profile'),
+    (null, '00000000-0000-4000-8000-0000000000b2', 'other');
+
+do $$
+declare
+    alice constant uuid := '00000000-0000-4000-8000-0000000000a1';
+    early_bird constant uuid := '00000000-0000-4000-8000-000000000001';
+    failed_constraint text;
+begin
+    assert (select direction from swipes where swiper_id = alice and swiped_id = early_bird) = 'pass',
+        'a report about someone the reporter never swiped on did not save a pass';
+    assert not exists (select 1 from swipes where swiper_id is null), 'a report without a reporter saved a swipe';
+    assert (select count(*) from swipes) = 9, 'the reports changed the swipes in another way';
+    -- The API tells from the constraint's name that the reporter has no profile
+    begin
+        insert into reports (reporter_id, reported_id, reason)
+        values ('00000000-0000-4000-8000-0000000000e5', alice, 'spam');
+        raise exception 'a report from an account without a profile was accepted';
+    exception when foreign_key_violation then
+        get stacked diagnostics failed_constraint = constraint_name;
+        assert failed_constraint = 'reports_reporter_id_fkey',
+            'a report from an account without a profile names the constraint ' || failed_constraint;
+    end;
+end $$;
+
+-- Deleting an account removes its profile and everything that refers to it,
+-- except the reports it sent, which stay without the account
 insert into user_skills (user_id, skill_id, type)
 select '00000000-0000-4000-8000-0000000000c3', id, 'teach' from skills where name = 'Guitar';
 insert into messages (sender_id, receiver_id, content)
@@ -116,6 +210,10 @@ begin
     assert not exists (select 1 from messages where carol in (sender_id, receiver_id)),
         'messages outlived the account';
     assert exists (select 1 from skills where name = 'Guitar'), 'a shared skill was deleted with one account';
+    assert not exists (select 1 from reports where reported_id = carol), 'a report outlived the account it was about';
+    assert (select count(*) from reports where reporter_id is null
+            and reported_id = '00000000-0000-4000-8000-0000000000a1' and reason = 'harassment') = 1,
+        'a report was deleted with the account that sent it';
 end $$;
 
 -- Row level security is on for every table and no policy opens one up. So
@@ -126,7 +224,7 @@ do $$
 begin
     assert (select count(*) from pg_class
             where relnamespace = 'public'::regnamespace and relrowsecurity
-              and relname in ('profiles', 'skills', 'user_skills', 'swipes', 'matches', 'messages')) = 6,
+              and relname in ('profiles', 'skills', 'user_skills', 'swipes', 'matches', 'messages', 'reports')) = 7,
         'row level security is not enabled on every table';
     assert not exists (select 1 from pg_policies where schemaname = 'public'),
         'a row level security policy opens a table';
@@ -138,6 +236,7 @@ do $$
 begin
     assert (select count(*) from profiles) = 0, 'a role without a policy can read profiles';
     assert (select count(*) from messages) = 0, 'a role without a policy can read messages';
+    assert (select count(*) from reports) = 0, 'a role without a policy can read reports';
 end $$;
 
 reset role;
@@ -171,19 +270,23 @@ reset role;
 do $$
 begin
     assert not exists (select 1 from profiles where bio = 'changed'), 'a blocked update changed a profile';
-    assert (select count(*) from swipes) = 4, 'a blocked delete removed swipes';
+    assert (select count(*) from swipes) = 5, 'a blocked delete removed swipes';
 end $$;
 
 -- schema.sql can be run again: it keeps the data and does not add a second
--- copy of either trigger
+-- copy of any trigger
 \ir ../../schema.sql
 
 do $$
 begin
     assert (select count(*) from profiles) = 3, 'running schema.sql again changed the profiles';
-    assert (select count(*) from swipes) = 4, 'running schema.sql again changed the swipes';
+    assert (select count(*) from swipes) = 5, 'running schema.sql again changed the swipes';
     assert (select count(*) from matches) = 1, 'running schema.sql again changed the matches';
-    assert (select count(*) from pg_trigger where tgname in ('on_auth_user_created', 'on_swipe_created')) = 2,
+    assert (select count(*) from reports) = 3, 'running schema.sql again changed the reports';
+    assert (select count(*) from pg_indexes where schemaname = 'public' and tablename = 'reports') = 3,
+        'running schema.sql again duplicated an index of the reports';
+    assert (select count(*) from pg_trigger
+            where tgname in ('on_auth_user_created', 'on_swipe_created', 'on_report_created')) = 3,
         'running schema.sql again duplicated a trigger';
 end $$;
 

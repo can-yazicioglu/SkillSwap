@@ -147,6 +147,7 @@ def test_the_card_works_with_an_older_copy_of_the_page(fake, open_page, alice, b
     expect(page.locator("#profile-name")).to_have_text("bob")
     expect(page.locator("#teach-skills .skill-tag-shared")).to_have_text(["Python"])
     expect(page.locator("#btn-like")).to_be_enabled()
+    expect(report_button(page, "bob")).to_be_enabled()
     assert error_alerts(page) == []
 
 
@@ -232,6 +233,7 @@ def test_a_profile_that_cannot_be_loaded_shows_the_error(fake, open_page, alice,
     expect(page.locator("#profile-name")).to_have_text("Could not load a profile")
     expect(page.locator("#btn-like")).to_be_disabled()
     expect(page.locator("#btn-pass")).to_be_disabled()
+    expect(page.locator("#swipe-card .report-btn")).to_be_disabled()
     assert [row["swiped_id"] for row in fake.rows("swipes", swiper_id=alice.id)] == [bob.id]
 
 
@@ -337,11 +339,16 @@ NOTICE = "#message-list .chat-notice"
 STATUS = "#chat-status"
 
 
+def stop_clock(page):
+    """Stops the clock of a page that has not loaded yet, so that its timers run only when the test moves it"""
+    page.clock.install(time=CLOCK_START)
+    page.clock.pause_at(CLOCK_START + timedelta(seconds=1))
+
+
 def open_chat(open_page, user, username, before_load=None):
     """Opens the chat with the page's clock stopped, so that it checks only when the test moves the clock."""
     def prepare(page):
-        page.clock.install(time=CLOCK_START)
-        page.clock.pause_at(CLOCK_START + timedelta(seconds=1))
+        stop_clock(page)
         page.add_init_script(RECORD_CHAT_READS)
         if before_load is not None:
             before_load(page)
@@ -769,8 +776,10 @@ def test_the_chat_stops_when_the_conversation_is_closed(fake, open_page, alice, 
     assert contrast(status) >= 4.5
     expect(page.locator("#message-input")).to_be_disabled()
     expect(page.locator("#send-btn")).to_be_disabled()
-    # There is no match left to end
+    # There is no match left to end. The other user can still be reported
+    # when the match ended, but not when they are gone or the session ended.
     expect(page.locator(".unmatch-btn")).to_have_count(0)
+    expect(report_button(page, "bob")).to_have_count(1 if status_code == 403 else 0)
     # Messages already shown stay, and the page stops asking
     expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Hi Alice"])
     page.clock.run_for(20 * POLL)
@@ -784,12 +793,14 @@ def test_a_chat_with_an_unknown_or_missing_user_says_why(fake, open_page, alice)
     expect(page.locator(NOTICE)).to_have_count(0)
     expect(page.locator("#message-input")).to_be_disabled()
     expect(page.locator(".unmatch-btn")).to_have_count(0)
+    expect(page.locator(".report-btn")).to_have_count(0)
 
     page = open_chat(open_page, alice, None)
     expect(page.locator(STATUS)).to_have_text("Choose someone to chat with from your matches.")
     expect(page.locator("#chat-username")).to_have_text("Chat")
     expect(page.locator("#send-btn")).to_be_disabled()
     expect(page.locator(".unmatch-btn")).to_have_count(0)
+    expect(page.locator(".report-btn")).to_have_count(0)
     page.clock.run_for(5 * POLL)
     assert chat_reads(page) == []
     assert error_alerts(page) == []
@@ -928,19 +939,31 @@ def test_a_message_over_the_length_limit_stays_in_the_input(fake, open_page, ali
     assert fake.rows("messages") == []
 
 
-def test_a_send_to_a_closed_conversation_stops_the_chat(fake, open_page, alice, bob):
+@pytest.mark.parametrize("status_code, detail", [
+    (403, "You can only message users you have matched with"),
+    (404, "User not found"),
+    (401, "Not authenticated"),
+])
+def test_a_send_to_a_closed_conversation_stops_the_chat(fake, open_page, alice, bob, status_code, detail):
     matched(fake, alice, bob)
     page = open_chat(open_page, alice, "bob")
     expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
-    detail = "You can only message users you have matched with"
     page.route(lambda url: urlparse(url).path == "/api/chat",
-               lambda route: route.fulfill(status=403, json={"detail": detail})
+               lambda route: route.fulfill(status=status_code, json={"detail": detail})
                if route.request.method == "POST" else route.fallback())
     page.fill("#message-input", "Hello?")
     page.press("#message-input", "Enter")
     expect(page.locator(STATUS)).to_have_text(detail)
     expect(page.locator("#message-input")).to_be_disabled()
     expect(page.locator("#message-input")).to_have_value("Hello?")
+    # As when a check finds the conversation closed, the other user can still
+    # be reported when the match ended, but not when they are gone or the
+    # session ended
+    expect(page.locator(".unmatch-btn")).to_have_count(0)
+    if status_code == 403:
+        expect(report_button(page, "bob")).to_be_enabled()
+    else:
+        expect(report_button(page, "bob")).to_have_count(0)
     page.clock.run_for(10 * POLL)
     assert chat_reads(page) == ["0"]
 
@@ -1000,6 +1023,7 @@ def test_the_chat_works_with_an_older_copy_of_the_page(fake, open_page, alice, b
     page.press("#message-input", "Enter")
     expect(texts).to_have_text(["Hi Alice", "Guitar on Friday?", "Yes"])
     expect(unmatch_button(page, "bob")).to_be_visible()
+    expect(report_button(page, "bob")).to_be_visible()
     assert error_alerts(page) == []
 
 
@@ -1040,9 +1064,9 @@ def hold(page, method, path):
     return held
 
 
-def wait_for(page, held):
+def wait_for(page, held, count=1):
     deadline = time.monotonic() + 10
-    while not held:
+    while len(held) < count:
         assert time.monotonic() < deadline, "the request did not come"
         page.wait_for_timeout(20)
 
@@ -1457,21 +1481,618 @@ def test_a_double_click_on_unmatch_ends_the_match_once_and_stays_on_the_page(fak
 
 
 @pytest.mark.parametrize("path, avatar", [("/matches", ".match-item .avatar"), ("/chat?username={name}", "#chat-avatar")])
-def test_a_long_name_leaves_room_for_the_unmatch_button_on_a_phone(fake, open_page, alice, path, avatar):
+def test_a_long_name_leaves_room_for_the_buttons_on_a_phone(fake, open_page, alice, path, avatar):
     name = "x" * 80
     matched(fake, alice, fake.add_user("long@example.com", name))
     page = open_page(alice, path.format(name=name))
     page.set_viewport_size({"width": 320, "height": 640})
-    button = unmatch_button(page, name)
-    expect(button).to_be_visible()
+    buttons = [unmatch_button(page, name)] + ([report_button(page, name)] if path.startswith("/chat") else [])
+    for button in buttons:
+        expect(button).to_be_visible()
     # Rows on the matches page grow into place, and sizes are only final after that
     page.evaluate("() => Promise.all(document.getAnimations().map((animation) => animation.finished))")
-    box = button.bounding_box()
-    assert box["x"] >= 0 and box["x"] + box["width"] <= 320
+    for button in buttons:
+        box = button.bounding_box()
+        assert box["x"] >= 0 and box["x"] + box["width"] <= 320
     assert page.evaluate("document.documentElement.scrollWidth") <= 320
     # The name wraps, and the round avatar keeps its shape
     box = page.locator(avatar).bounding_box()
     assert box["width"] == box["height"] >= 40
+    if path.startswith("/chat"):
+        # Report goes above Unmatch, so the name keeps the room it has next to Unmatch alone
+        unmatch_box, report_box = (button.bounding_box() for button in buttons)
+        assert report_box["y"] + report_box["height"] <= unmatch_box["y"]
+        width = page.locator("#chat-username").bounding_box()["width"]
+        page.evaluate("document.querySelector('.report-btn').remove()")
+        assert page.locator("#chat-username").bounding_box()["width"] == pytest.approx(width, abs=0.5)
+
+
+# Reporting, from the swipe card and from the chat
+REASON_LABELS = {"spam": "Spam or scam", "harassment": "Harassment or hate", "inappropriate": "Inappropriate content",
+                 "fake_profile": "Fake profile", "other": "Something else"}
+REPORT_TEXT = "Your report goes to the people who run SkillSwap, and the person you report is not told about it. "
+DETAILS = "More details (optional)"
+
+
+def report_button(page, username):
+    return page.get_by_role("button", name=f"Report {username}", exact=True)
+
+
+def report_dialog(page, username):
+    return page.get_by_role("dialog", name=f"Report {username}", exact=True)
+
+
+def send_report(page, username, reason, details=""):
+    """Answers the dialog that asks why the user reports username"""
+    dialog = report_dialog(page, username)
+    dialog.get_by_label(REASON_LABELS[reason]).check()
+    if details:
+        dialog.get_by_label(DETAILS).fill(details)
+    dialog.get_by_role("button", name="Send report").click()
+    expect(page.locator("dialog")).to_have_count(0)
+
+
+def saved_reports(fake):
+    names = {row["id"]: row["username"] for row in fake.rows("profiles")}
+    return [(names.get(row["reporter_id"]), names.get(row["reported_id"]), row["reason"], row["details"])
+            for row in fake.rows("reports")]
+
+
+def record_reports(page):
+    sent = []
+    page.on("request", lambda request: sent.append(request.post_data_json)
+            if urlparse(request.url).path == "/api/reports" else None)
+    return sent
+
+
+def fail_reports(page, **response):
+    """Answers every report with this response, or as if there were no connection"""
+    page.route(lambda url: urlparse(url).path == "/api/reports",
+               lambda route: route.fulfill(**response) if response else route.abort())
+
+
+def open_swipe_on(open_page, user, other, before_load=None):
+    """Opens the swipe page with other on the card, ahead of everyone else"""
+    save_profile(user.id, "", teach_skills=[], learn_skills=["Python"])
+    save_profile(other.id, "", teach_skills=["Python"], learn_skills=[])
+    page = open_page(user, "/swipe", before_load=before_load)
+    expect(page.locator("#profile-name")).to_have_text(other.username)
+    return page
+
+
+def test_report_from_the_swipe_card(fake, open_page, alice, bob, carol):
+    page = open_swipe_on(open_page, alice, bob)
+    sent = record_reports(page)
+    button = report_button(page, "bob")
+    expect(button).to_be_enabled()
+    assert contrast(button) >= 4.5
+
+    button.click()
+    dialog = report_dialog(page, "bob")
+    expect(dialog).to_have_accessible_description(REPORT_TEXT + "You will not see them in Swipe again.")
+    expect(dialog.get_by_role("group", name="Why are you reporting bob?")).to_be_visible()
+    expect(dialog.get_by_label("Spam or scam")).to_be_focused()
+    assert contrast(dialog.get_by_role("button", name="Send report")) >= 4.5
+    # In the middle of the page, although style.css resets every margin
+    box = dialog.bounding_box()
+    viewport = page.viewport_size
+    assert abs(box["x"] + box["width"] / 2 - viewport["width"] / 2) <= 1
+    assert abs(box["y"] + box["height"] / 2 - viewport["height"] / 2) <= 1
+
+    # A reason is needed, and the page asks for one without sending anything
+    dialog.get_by_label(DETAILS).fill("  Copies someone else's photos  ")
+    dialog.get_by_role("button", name="Send report").click()
+    reason_error = dialog.get_by_text("Choose why you are reporting them.")
+    expect(reason_error).to_be_visible()
+    assert contrast(reason_error) >= 4.5
+    first = dialog.get_by_label("Spam or scam")
+    expect(first).to_be_focused()
+    expect(first).to_have_attribute("aria-invalid", "true")
+    expect(first).to_have_accessible_description("Choose why you are reporting them.")
+    assert sent == []
+
+    send_report(page, "bob", "fake_profile")
+    message = "Thanks for reporting bob. You will not see them in Swipe again."
+    expect(page.get_by_role("status")).to_have_text(message)
+    assert success_alerts(page) == [message]
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    # The focus goes back to the button, which now reports the next person
+    expect(report_button(page, "carol")).to_be_focused()
+    assert sent == [{"username": "bob", "reason": "fake_profile", "details": "Copies someone else's photos"}]
+    assert saved_reports(fake) == [("alice", "bob", "fake_profile", "Copies someone else's photos")]
+    assert [row["direction"] for row in fake.rows("swipes", swiper_id=alice.id, swiped_id=bob.id)] == ["pass"]
+
+    # When nobody is left, the button goes with the card
+    report_button(page, "carol").click()
+    send_report(page, "carol", "spam")
+    expect(page.locator("#swipe-card")).to_contain_text("No more profiles for now")
+    expect(page.locator(".report-btn")).to_have_count(0)
+    assert len(fake.rows("reports")) == 2
+    assert error_alerts(page) == []
+
+
+def test_report_with_the_keyboard(fake, open_page, alice, bob, carol):
+    page = open_swipe_on(open_page, alice, bob)
+    report_button(page, "bob").focus()
+    page.keyboard.press("Enter")
+    dialog = report_dialog(page, "bob")
+    expect(dialog.get_by_label("Spam or scam")).to_be_focused()
+    # The arrow keys choose a reason
+    page.keyboard.press("ArrowDown")
+    expect(dialog.get_by_label("Harassment or hate")).to_be_checked()
+    page.keyboard.press("Tab")
+    expect(dialog.get_by_label(DETAILS)).to_be_focused()
+    page.keyboard.type("Rude messages")
+    page.keyboard.press("Tab")
+    page.keyboard.press("Tab")
+    expect(dialog.get_by_role("button", name="Send report")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    expect(report_button(page, "carol")).to_be_focused()
+    assert saved_reports(fake) == [("alice", "bob", "harassment", "Rude messages")]
+
+
+def test_cancelling_a_report_sends_nothing(fake, open_page, alice, bob):
+    page = open_swipe_on(open_page, alice, bob)
+    sent = record_reports(page)
+    button = report_button(page, "bob")
+    dialog = report_dialog(page, "bob")
+    for cancel in (lambda: dialog.get_by_role("button", name="Cancel").click(),
+                   lambda: page.keyboard.press("Escape")):
+        button.click()
+        expect(dialog).to_be_visible()
+        dialog.get_by_label("Harassment or hate").check()
+        cancel()
+        expect(page.locator("dialog")).to_have_count(0)
+        expect(button).to_be_focused()
+    expect(page.locator("#profile-name")).to_have_text("bob")
+    assert sent == []
+    assert fake.rows("reports") == []
+    assert fake.rows("swipes") == []
+    # The card works as before
+    page.click("#btn-pass")
+    expect(page.locator("#swipe-card")).to_contain_text("No more profiles for now")
+    assert [row["direction"] for row in fake.rows("swipes")] == ["pass"]
+    assert page.evaluate("window.shownAlerts") == []
+
+
+@pytest.mark.parametrize("response, message", [
+    ({}, "The report could not be sent. Check your connection and try again."),
+    ({"status": 503, "json": {"detail": "Sign-in could not be checked. Try again in a moment."}},
+     "Sign-in could not be checked. Try again in a moment."),
+    ({"status": 500, "content_type": "text/plain", "body": "Internal Server Error"}, "Something went wrong (error 500)"),
+])
+def test_a_report_that_fails_keeps_the_dialog_and_what_was_written(fake, open_page, alice, bob, response, message):
+    page = open_swipe_on(open_page, alice, bob)
+    fail_reports(page, **response)
+    report_button(page, "bob").click()
+    dialog = report_dialog(page, "bob")
+    dialog.get_by_label("Inappropriate content").check()
+    dialog.get_by_label(DETAILS).fill("Rude bio")
+    dialog.get_by_role("button", name="Send report").click()
+
+    failure = dialog.get_by_role("alert")
+    expect(failure).to_have_text(message)
+    assert contrast(failure) >= 4.5
+    expect(dialog.get_by_label("Inappropriate content")).to_be_checked()
+    expect(dialog.get_by_label(DETAILS)).to_have_value("Rude bio")
+    send = dialog.get_by_role("button", name="Send report")
+    expect(send).to_be_enabled()
+    expect(send).to_be_focused()
+    expect(dialog.get_by_role("button", name="Cancel")).to_be_enabled()
+    expect(page.locator("#profile-name")).to_have_text("bob")
+    assert fake.rows("reports") == []
+    assert error_alerts(page) == []
+
+    # Sending again works once the server answers
+    page.unroute_all()
+    send.click()
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator("#swipe-card")).to_contain_text("No more profiles for now")
+    assert saved_reports(fake) == [("alice", "bob", "inappropriate", "Rude bio")]
+
+
+def test_report_details_over_the_limit_are_refused_in_the_dialog(fake, open_page, alice, bob):
+    page = open_swipe_on(open_page, alice, bob)
+    sent = record_reports(page)
+    report_button(page, "bob").click()
+    dialog = report_dialog(page, "bob")
+    dialog.get_by_label("Something else").check()
+    details = dialog.get_by_label(DETAILS)
+    details.fill("\N{GRINNING FACE}" * 1000 + "!")
+    dialog.get_by_role("button", name="Send report").click()
+    error = "Details can have at most 1,000 characters. These have 1,001."
+    expect(dialog.get_by_text(error)).to_be_visible()
+    expect(details).to_be_focused()
+    expect(details).to_have_attribute("aria-invalid", "true")
+    expect(details).to_have_accessible_description(error)
+    page.wait_for_timeout(300)
+    assert sent == []
+
+    # Characters count as the server counts them, so 1,000 emoji fit
+    details.fill("\N{GRINNING FACE}" * 1000)
+    dialog.get_by_role("button", name="Send report").click()
+    expect(page.locator("dialog")).to_have_count(0)
+    assert saved_reports(fake) == [("alice", "bob", "other", "\N{GRINNING FACE}" * 1000)]
+
+
+def test_a_report_on_its_way_cannot_be_cancelled_or_sent_twice(fake, open_page, alice, bob):
+    page = open_swipe_on(open_page, alice, bob)
+    held = hold(page, "POST", "/api/reports")
+    report_button(page, "bob").click()
+    dialog = report_dialog(page, "bob")
+    dialog.get_by_label("Spam or scam").check()
+    dialog.get_by_role("button", name="Send report").dblclick()
+    wait_for(page, held)
+    expect(dialog.get_by_role("button", name="Sending...")).to_be_disabled()
+    expect(dialog.get_by_role("button", name="Cancel")).to_be_disabled()
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(300)
+    expect(dialog).to_be_visible()
+    held[0].fallback()
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator("#swipe-card")).to_contain_text("No more profiles for now")
+    page.wait_for_timeout(300)
+    assert len(held) == 1
+    assert len(fake.rows("reports")) == 1
+
+
+def close_while_sending(page, dialog, held):
+    """Sends the report in the dialog and closes it with Escape before the answer comes"""
+    dialog.get_by_label("Spam or scam").check()
+    dialog.get_by_role("button", name="Send report").click()
+    wait_for(page, held)
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(300)
+    expect(dialog).to_be_visible()
+    # A browser lets the page refuse Escape only a few times, and then closes the dialog
+    for _ in range(5):
+        if page.locator("dialog").count() == 0:
+            break
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(300)
+    expect(page.locator("dialog")).to_have_count(0)
+
+
+def test_a_report_that_fails_after_the_dialog_closed_says_so(fake, open_page, alice, bob, carol):
+    page = open_swipe_on(open_page, alice, bob)
+    held = hold(page, "POST", "/api/reports")
+    report_button(page, "bob").click()
+    close_while_sending(page, report_dialog(page, "bob"), held)
+    # The card waits for the answer
+    page.click("#btn-like")
+    page.wait_for_timeout(600)
+    expect(page.locator("#profile-name")).to_have_text("bob")
+    held[0].abort()
+    expect(page.locator(".alert-error")).to_have_text(
+        "The report could not be sent. Check your connection and try again.")
+    expect(page.locator("#profile-name")).to_have_text("bob")
+    # The card works again, and nothing was saved
+    page.click("#btn-pass")
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    assert fake.rows("reports") == []
+    assert [row["direction"] for row in fake.rows("swipes", swiper_id=alice.id)] == ["pass"]
+
+
+def test_the_second_click_of_a_double_click_never_answers_the_report_dialog(fake, open_page, alice, bob, carol):
+    page = open_swipe_on(open_page, alice, bob)
+    sent = record_reports(page)
+    report_button(page, "bob").click()
+    dialog = report_dialog(page, "bob")
+    for target in (dialog.get_by_role("button", name="Cancel"), dialog.get_by_role("button", name="Send report"),
+                   dialog.get_by_text("Fake profile")):
+        second_click(page, target)
+        expect(dialog).to_be_visible()
+    expect(dialog.get_by_label("Fake profile")).not_to_be_checked()
+    expect(dialog.locator(".form-error.show")).to_have_count(0)
+
+    # The first click of a double click on Cancel closed the dialog, and the
+    # second one lands on Like behind it
+    dialog.get_by_role("button", name="Cancel").click()
+    expect(page.locator("dialog")).to_have_count(0)
+    second_click(page, page.locator("#btn-like"))
+    page.wait_for_timeout(600)
+    expect(page.locator("#profile-name")).to_have_text("bob")
+    assert fake.rows("swipes", swiper_id=alice.id) == []
+
+    # The same after a report, when the second click lands on Pass. Only that
+    # click does nothing, and the next one swipes.
+    report_button(page, "bob").click()
+    send_report(page, "bob", "spam")
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    second_click(page, page.locator("#btn-pass"))
+    page.wait_for_timeout(600)
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    page.click("#btn-like")
+    expect(page.locator("#swipe-card")).to_contain_text("No more profiles for now")
+    assert [(row["swiped_id"], row["direction"]) for row in fake.rows("swipes", swiper_id=alice.id)] == [
+        (bob.id, "pass"), (carol.id, "like")]
+    assert len(sent) == 1
+
+
+def test_the_second_click_of_a_double_click_on_the_report_dialog_sends_no_message(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    page.fill("#message-input", "Not ready yet")
+    report_button(page, "bob").click()
+    expect(report_dialog(page, "bob")).to_be_visible()
+    # The first click of a double click on Cancel closes the dialog, and the
+    # second one lands on Send behind it, as it can on a phone. Chromium can
+    # send that click before the dialog's close event, as here, where both
+    # come in one task.
+    page.evaluate("""() => {
+        const click = (element, detail) => element.dispatchEvent(
+            new MouseEvent('click', { bubbles: true, cancelable: true, detail }));
+        click([...document.querySelectorAll('dialog button')].find((button) => button.textContent === 'Cancel'), 1);
+        click(document.getElementById('send-btn'), 2);
+    }""")
+    expect(page.locator("dialog")).to_have_count(0)
+    page.wait_for_timeout(300)
+    assert fake.rows("messages") == []
+    expect(page.locator("#message-input")).to_have_value("Not ready yet")
+    # The next click sends it
+    page.click("#send-btn")
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Not ready yet"])
+
+
+@pytest.mark.parametrize("button, direction", [("#btn-like", "like"), ("#btn-pass", "pass")])
+def test_a_quick_second_click_swipes_the_next_card(fake, open_page, alice, bob, carol, button, direction):
+    page = open_swipe_on(open_page, alice, bob)
+    # A report dialog opened and closed before changes nothing about it
+    report_button(page, "bob").click()
+    report_dialog(page, "bob").get_by_role("button", name="Cancel").click()
+    expect(page.locator("dialog")).to_have_count(0)
+    page.click(button)
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    # Someone who swipes quickly clicks at the same place soon after the last
+    # click, which makes this the second click of a double click
+    second_click(page, page.locator(button))
+    expect(page.locator("#swipe-card")).to_contain_text("No more profiles for now")
+    assert [(row["swiped_id"], row["direction"]) for row in fake.rows("swipes", swiper_id=alice.id)] == [
+        (bob.id, direction), (carol.id, direction)]
+
+
+@pytest.mark.parametrize("arrived", [False, True], ids=["first try lost", "first try saved late"])
+def test_a_report_that_gets_no_answer_in_time_can_be_sent_again(fake, open_page, alice, bob, carol, arrived):
+    page = open_swipe_on(open_page, alice, bob, before_load=stop_clock)
+    held = hold(page, "POST", "/api/reports")
+    report_button(page, "bob").click()
+    dialog = report_dialog(page, "bob")
+    dialog.get_by_label("Harassment or hate").check()
+    dialog.get_by_label(DETAILS).fill("Rude messages")
+    dialog.get_by_role("button", name="Send report").click()
+    wait_for(page, held)
+    page.clock.run_for(14999)
+    expect(dialog.get_by_role("button", name="Sending...")).to_be_disabled()
+    with page.expect_console_message(lambda message: "API Error [POST /reports]" in message.text):
+        page.clock.run_for(1)
+    expect(dialog.get_by_role("alert")).to_have_text(
+        "The report got no answer in time. Send it again to make sure it arrives.")
+    send = dialog.get_by_role("button", name="Send report")
+    expect(send).to_be_focused()
+    expect(dialog.get_by_role("button", name="Cancel")).to_be_enabled()
+    expect(dialog.get_by_label("Harassment or hate")).to_be_checked()
+    expect(dialog.get_by_label(DETAILS)).to_have_value("Rude messages")
+
+    # The second try gets an answer. When the first one reached the server
+    # after all, the answer is 409, which counts as sent too.
+    if arrived:
+        fake.insert("reports", {"reporter_id": alice.id, "reported_id": bob.id, "reason": "harassment",
+                                "details": "Rude messages"})
+    send.click()
+    wait_for(page, held, 2)
+    held[1].fallback()
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    outcome = "You have already reported bob." if arrived else "Thanks for reporting bob."
+    assert success_alerts(page) == [f"{outcome} You will not see them in Swipe again."]
+    assert saved_reports(fake) == [("alice", "bob", "harassment", "Rude messages")]
+
+
+def test_a_report_that_gets_no_answer_after_the_dialog_closed_says_so(fake, open_page, alice, bob, carol):
+    page = open_swipe_on(open_page, alice, bob, before_load=lambda page: page.clock.install(time=CLOCK_START))
+    held = hold(page, "POST", "/api/reports")
+    report_button(page, "bob").click()
+    close_while_sending(page, report_dialog(page, "bob"), held)
+    with page.expect_console_message(lambda message: "API Error [POST /reports]" in message.text):
+        page.clock.fast_forward(15000)
+    expect(page.locator(".alert-error")).to_have_text(
+        "The report got no answer in time. Send it again to make sure it arrives.")
+    # The card works again, and nothing was saved
+    page.click("#btn-pass")
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    assert fake.rows("reports") == []
+
+
+def test_report_from_the_chat(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    message(fake, bob, alice, "Send me your password")
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Send me your password"])
+    button = report_button(page, "bob")
+    assert contrast(button) >= 4.5
+
+    button.click()
+    dialog = report_dialog(page, "bob")
+    expect(dialog).to_have_accessible_description(
+        REPORT_TEXT + "Your match ends, and you will not see each other in Swipe again.")
+    send_report(page, "bob", "harassment", "Asked for my password")
+    status = page.locator(STATUS)
+    expect(status).to_have_text("Thanks for reporting bob. Your match has ended.")
+    # It is what the user asked for, not an error
+    expect(status).not_to_have_class(re.compile(r"\bchat-status-error\b"))
+    expect(page.locator("#message-input")).to_be_disabled()
+    expect(page.locator("#send-btn")).to_be_disabled()
+    expect(page.locator(".chat-actions button")).to_have_count(0)
+    expect(page.get_by_role("link", name="Back to matches")).to_be_focused()
+    assert saved_reports(fake) == [("alice", "bob", "harassment", "Asked for my password")]
+    assert fake.rows("matches") == []
+    # The messages stay on the page and in the database, and the page stops asking for new ones
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Send me your password"])
+    reads = len(chat_reads(page))
+    page.clock.run_for(20 * POLL)
+    assert len(chat_reads(page)) == reads
+    assert len(fake.rows("messages")) == 1
+    assert error_alerts(page) == []
+
+
+def test_a_chat_closed_by_the_other_user_can_still_report_them(fake, api, open_page, alice, bob):
+    matched(fake, alice, bob)
+    message(fake, bob, alice, "You will regret this")
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["You will regret this"])
+    assert api.delete("/api/matches", headers=bob.headers, params={"username": "alice"}).status_code == 200
+    page.clock.run_for(POLL)
+    expect(page.locator(STATUS)).to_have_text("You can only read conversations with users you have matched with")
+    expect(unmatch_button(page, "bob")).to_have_count(0)
+
+    report_button(page, "bob").click()
+    expect(report_dialog(page, "bob")).to_have_accessible_description(
+        REPORT_TEXT + "You will not see them in Swipe again.")
+    send_report(page, "bob", "harassment")
+    expect(page.locator(STATUS)).to_have_text("Thanks for reporting bob.")
+    expect(report_button(page, "bob")).to_have_count(0)
+    expect(page.get_by_role("link", name="Back to matches")).to_be_focused()
+    assert saved_reports(fake) == [("alice", "bob", "harassment", "")]
+
+
+def test_a_chat_that_the_user_unmatched_can_still_report(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    unmatch_button(page, "bob").click()
+    confirm_unmatch(page, "bob")
+    expect(page.locator(STATUS)).to_have_text("You unmatched bob.")
+    report_button(page, "bob").click()
+    send_report(page, "bob", "spam")
+    expect(page.locator(STATUS)).to_have_text("Thanks for reporting bob.")
+    assert saved_reports(fake) == [("alice", "bob", "spam", "")]
+
+
+def test_a_repeated_report_counts_as_sent(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    # A report from another tab, which this chat has not checked since
+    fake.insert("reports", {"reporter_id": alice.id, "reported_id": bob.id, "reason": "spam"})
+    report_button(page, "bob").click()
+    send_report(page, "bob", "other")
+    expect(page.locator(STATUS)).to_have_text("You have already reported bob. Your match has ended.")
+    assert saved_reports(fake) == [("alice", "bob", "spam", "")]
+    assert fake.rows("matches") == []
+    assert error_alerts(page) == []
+
+
+def test_report_in_the_chat_waits_for_the_first_answer(fake, open_page, alice, carol):
+    # Alice never matched with carol, which only the first answer tells
+    reads = {}
+    page = open_chat(open_page, alice, "carol",
+                     before_load=lambda page: reads.setdefault("held", hold(page, "GET", "/api/chat")))
+    wait_for(page, reads["held"])
+    button = report_button(page, "carol")
+    expect(button).to_be_disabled()
+    reads["held"][0].fallback()
+    expect(page.locator(STATUS)).to_have_text("You can only read conversations with users you have matched with")
+    expect(button).to_be_enabled()
+    button.click()
+    expect(report_dialog(page, "carol")).to_have_accessible_description(
+        REPORT_TEXT + "You will not see them in Swipe again.")
+    send_report(page, "carol", "spam")
+    expect(page.locator(STATUS)).to_have_text("Thanks for reporting carol.")
+    assert saved_reports(fake) == [("alice", "carol", "spam", "")]
+
+
+@pytest.mark.parametrize("unmatch_first", [True, False], ids=["unmatch saved first", "report saved first"])
+def test_an_unmatch_answer_that_comes_after_a_report_keeps_the_report_status(fake, open_page, alice, bob,
+                                                                             unmatch_first):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    held = hold(page, "DELETE", "/api/matches")
+    unmatch_button(page, "bob").click()
+    confirm_unmatch(page, "bob")
+    wait_for(page, held)
+    # The server gets the unmatch before the report, or after it, and the page
+    # gets the answer to the unmatch last
+    answer = held[0].fetch() if unmatch_first else None
+    report_button(page, "bob").click()
+    send_report(page, "bob", "harassment")
+    reported = "Thanks for reporting bob. Your match has ended."
+    expect(page.locator(STATUS)).to_have_text(reported)
+    if unmatch_first:
+        assert answer.status == 200
+        held[0].fulfill(response=answer)
+        page.wait_for_timeout(300)
+    else:
+        with page.expect_console_message(lambda message: "API Error [DELETE /matches" in message.text):
+            held[0].fallback()
+        page.evaluate("0")
+    expect(page.locator(STATUS)).to_have_text(reported)
+    assert error_alerts(page) == []
+    assert fake.rows("matches") == []
+    assert saved_reports(fake) == [("alice", "bob", "harassment", "")]
+
+
+def test_an_unmatch_answer_that_comes_after_a_check_found_the_match_gone_says_so(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    held = hold(page, "DELETE", "/api/matches")
+    unmatch_button(page, "bob").click()
+    confirm_unmatch(page, "bob")
+    wait_for(page, held)
+    # The server ends the match, and the next check finds that out before the
+    # answer to the unmatch comes. The answer says more than the check.
+    answer = held[0].fetch()
+    assert answer.status == 200
+    page.clock.run_for(POLL)
+    expect(page.locator(STATUS)).to_have_text("You can only read conversations with users you have matched with")
+    held[0].fulfill(response=answer)
+    expect(page.locator(STATUS)).to_have_text("You unmatched bob.")
+    expect(report_button(page, "bob")).to_be_enabled()
+
+
+def test_a_report_still_on_its_way_after_the_dialog_closed_gives_its_answer(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    sent = record_reports(page)
+    held = hold(page, "POST", "/api/reports")
+    report_button(page, "bob").click()
+    close_while_sending(page, report_dialog(page, "bob"), held)
+    # The report on its way is the only one
+    report_button(page, "bob").click()
+    page.wait_for_timeout(300)
+    expect(page.locator("dialog")).to_have_count(0)
+    held[0].fallback()
+    expect(page.locator(STATUS)).to_have_text("Thanks for reporting bob. Your match has ended.")
+    expect(page.locator(".chat-actions button")).to_have_count(0)
+    assert len(sent) == 1
+    assert saved_reports(fake) == [("alice", "bob", "spam", "")]
+    assert fake.rows("matches") == []
+
+
+def test_a_report_dialog_opened_before_the_chat_stopped_still_works(fake, api, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_chat(open_page, alice, "bob")
+    expect(page.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
+    report_button(page, "bob").click()
+    dialog = report_dialog(page, "bob")
+    # The other account goes away while the dialog is open
+    fake.update("profiles", {"username": "someone-else"}, id=bob.id)
+    page.clock.run_for(POLL)
+    expect(page.locator(STATUS)).to_have_text("User not found")
+    dialog.get_by_label("Spam or scam").check()
+    dialog.get_by_role("button", name="Send report").click()
+    expect(dialog.get_by_role("alert")).to_have_text("User not found")
+    dialog.get_by_role("button", name="Cancel").click()
+    expect(page.locator("dialog")).to_have_count(0)
+    # The button went when the chat stopped, so the focus goes to the back link
+    expect(report_button(page, "bob")).to_have_count(0)
+    expect(page.get_by_role("link", name="Back to matches")).to_be_focused()
+    assert fake.rows("reports") == []
 
 
 def open_form(open_page, path, before_load=None):

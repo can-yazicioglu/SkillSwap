@@ -61,6 +61,8 @@ class Table:
     references: dict[str, str] = field(default_factory=dict)
     checks: dict[str, tuple[str, ...]] = field(default_factory=dict)
     defaults: dict[str, object] = field(default_factory=dict)
+    # Pairs of columns that cannot hold the same value, like check (a <> b)
+    different: tuple[tuple[str, str], ...] = ()
 
 
 # Column types are "uuid", "identity" (bigint generated always as identity),
@@ -101,6 +103,16 @@ SCHEMA = {
                  "sent_at": "timestamptz"},
         not_null=("content",),
         references={"sender_id": "profiles", "receiver_id": "profiles"},
+    ),
+    "reports": Table(
+        columns={"id": "identity", "reporter_id": "uuid", "reported_id": "uuid", "reason": "text",
+                 "details": "text", "created_at": "timestamptz"},
+        not_null=("reported_id", "reason", "details"),
+        unique=(("id",), ("reporter_id", "reported_id")),
+        references={"reporter_id": "profiles", "reported_id": "profiles"},
+        checks={"reason": ("spam", "harassment", "inappropriate", "fake_profile", "other")},
+        defaults={"details": ""},
+        different=(("reporter_id", "reported_id"),),
     ),
 }
 
@@ -502,6 +514,11 @@ class FakeSupabase(httpx.BaseTransport):
             if row[column] is not None and row[column] not in allowed:
                 raise PostgrestError(400, "23514", f'new row for relation "{table_name}" violates check '
                                      f'constraint "{table_name}_{column}_check"')
+        for first, second in table.different:
+            # PostgreSQL names a check on several columns after the table alone
+            if row[first] is not None and row[first] == row[second]:
+                raise PostgrestError(400, "23514", f'new row for relation "{table_name}" violates check '
+                                     f'constraint "{table_name}_check"')
         for column, target in table.references.items():
             if row[column] is not None and not any(other["id"] == row[column] for other in self.tables[target]):
                 raise PostgrestError(409, "23503", f'insert or update on table "{table_name}" violates foreign key '
@@ -516,6 +533,9 @@ class FakeSupabase(httpx.BaseTransport):
                 raise PostgrestError(409, "23505", f'duplicate key value violates unique constraint "{name}"')
 
     def _after_insert(self, table_name: str, row: dict) -> None:
+        if table_name == "reports":
+            self._after_report(row)
+            return
         # Mirrors handle_new_swipe() in schema.sql: a like that is returned
         # creates one match, stored with the smaller user id first.
         if table_name != "swipes" or row["direction"] != "like":
@@ -529,6 +549,21 @@ class FakeSupabase(httpx.BaseTransport):
         user1_id, user2_id = sorted((row["swiper_id"], row["swiped_id"]))
         if not self.rows("matches", user1_id=user1_id, user2_id=user2_id):
             self._insert_all("matches", [{"user1_id": user1_id, "user2_id": user2_id}])
+
+    def _after_report(self, row: dict) -> None:
+        # Mirrors handle_new_report() in schema.sql: the reporter's swipe on the
+        # reported user becomes a pass, and a match between them ends.
+        reporter, reported = row["reporter_id"], row["reported_id"]
+        if reporter is None:
+            return
+        swipe = [swipe for swipe in self.tables["swipes"]
+                 if swipe["swiper_id"] == reporter and swipe["swiped_id"] == reported]
+        if swipe:
+            self._update_rows("swipes", swipe, {"direction": "pass"})
+        else:
+            self._insert_all("swipes", [{"swiper_id": reporter, "swiped_id": reported, "direction": "pass"}])
+        self.tables["matches"] = [match for match in self.tables["matches"]
+                                  if {match["user1_id"], match["user2_id"]} != {reporter, reported}]
 
     def _now(self) -> str:
         self._clock += timedelta(seconds=1)

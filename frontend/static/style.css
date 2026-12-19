@@ -697,6 +697,47 @@ textarea.form-input {
   cursor: not-allowed;
 }
 
+/* Reports a user, on the swipe card and in the chat header */
+.report-btn {
+  flex-shrink: 0;
+  padding: 6px 14px;
+  border: 1px solid #6E6E80;
+  border-radius: var(--radius-sm);
+  background: var(--bg-white);
+  color: var(--text-dark);
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.report-btn:hover {
+  background: var(--bg-light);
+}
+
+.report-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.swipe-card .report-btn {
+  margin-top: 20px;
+}
+
+/* Report and Unmatch in the chat header. On a phone one goes above the other,
+   so that a long name keeps as much room as it had next to Unmatch alone. */
+.chat-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.chat-actions .unmatch-btn {
+  margin-left: 0;
+}
+
 /* A long name wraps in the chat header, and the avatar keeps its size */
 #chat-username {
   overflow-wrap: anywhere;
@@ -738,6 +779,64 @@ textarea.form-input {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
+}
+
+/* The form in the dialog that sends a report */
+.report-reasons {
+  margin: 0 0 16px;
+  padding: 0;
+  border: none;
+}
+
+.report-reasons legend {
+  margin-bottom: 4px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.report-reason {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0;
+  cursor: pointer;
+}
+
+.report-reason input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--primary-purple);
+}
+
+.report-details-label {
+  display: block;
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+
+/* Darker than --accent-red, which has a contrast of only 4.2:1 on white */
+.report-dialog .form-error {
+  color: #C62828;
+}
+
+.report-failure {
+  margin-top: 16px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: #FDECEA;
+  color: #8E1B1B;
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.report-failure:empty {
+  display: none;
+}
+
+.report-form .confirm-dialog-buttons {
+  margin-top: 20px;
 }
 
 .match-last-message {
@@ -918,6 +1017,10 @@ textarea.form-input {
 
   .swipe-card {
     padding: 20px;
+  }
+
+  .chat-actions {
+    flex-direction: column;
   }
 
   .card {
