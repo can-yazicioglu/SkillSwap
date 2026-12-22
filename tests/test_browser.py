@@ -337,6 +337,23 @@ def test_user_content_is_shown_as_text_and_never_run(fake, open_page, alice, car
     assert page.evaluate("window.injected") is None
 
 
+def test_another_site_cannot_show_a_page_in_a_frame(open_page, server):
+    # Another site could otherwise lay a page of the app under its own content
+    # and trick someone into clicking Like, Unmatch or Report there. For the
+    # browser, localhost is another site than 127.0.0.1, so a page served from
+    # there frames the app.
+    other_site = server.replace("127.0.0.1", "localhost")
+    page = open_page(None, f"{other_site}/no-such-page", before_load=lambda page: page.route(
+        f"{other_site}/**", lambda route: route.continue_()))
+    page.evaluate("""(address) => new Promise((resolve) => {
+        const frame = document.createElement("iframe");
+        frame.addEventListener("load", resolve, { once: true });
+        frame.src = address;
+        document.body.append(frame);
+    })""", f"{server}/swipe")
+    assert [frame.url for frame in page.frames[1:]] == ["chrome-error://chromewebdata/"]
+
+
 # The chat checks for new messages every three seconds. The tests stop the
 # page's clock and move it on to make the page check, and the page records the
 # after value of each conversation read as it sends it.

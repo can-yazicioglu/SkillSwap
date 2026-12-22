@@ -1,4 +1,4 @@
-"""Authentication, configuration, pages, error responses, request body limits and requests served at the same time."""
+"""Authentication, configuration, pages, error responses, request body limits, response headers and requests served at the same time."""
 import asyncio
 import json
 import os
@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 import main
 from test_messages import match
@@ -296,6 +297,130 @@ def test_unknown_api_routes_and_files_keep_a_json_404(api, path):
     response = api.get(path)
     assert response.status_code == 404
     assert response.json() == {"detail": "Not Found"}
+
+
+SECURITY_HEADERS = {
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "content-security-policy": "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+    "referrer-policy": "strict-origin-when-cross-origin",
+}
+
+
+def in_chunks(size):
+    """A body of size bytes from a generator, sent without a Content-Length, so that the server does not know its size up front."""
+    for start in range(0, size, 65536):
+        yield b"x" * min(65536, size - start)
+
+
+def json_headers(user):
+    return {**user.headers, "Content-Type": "application/json"}
+
+
+# Each kind of answer that the app gives, with its status and how to ask for it
+PAGES_AND_FILES = {
+    "page": (200, lambda api, user: api.get("/swipe")),
+    "script": (200, lambda api, user: api.get("/static/app.js")),
+    "stylesheet": (200, lambda api, user: api.get("/static/style.css")),
+    "image": (200, lambda api, user: api.get("/static/logo.png")),
+    "404-page": (404, lambda api, user: api.get("/no-such-page")),
+    "404-page-for-a-path-that-starts-like-the-api": (404, lambda api, user: api.get("/apix")),
+    "missing-file": (404, lambda api, user: api.get("/static/no-such-file.js")),
+}
+API_ANSWERS = {
+    "config": (200, lambda api, user: api.get("/config")),
+    "profile": (200, lambda api, user: api.get("/api/profile", headers=user.headers)),
+    "no-token": (401, lambda api, user: api.get("/api/profile")),
+    "unknown-route": (404, lambda api, user: api.get("/api/no-such-route")),
+    "api-root": (404, lambda api, user: api.get("/api")),
+    "invalid-request": (422, lambda api, user: api.post("/api/swipe", headers=user.headers, json={})),
+    "body-declared-too-large": (413, lambda api, user: api.post(
+        "/api/profile", headers=json_headers(user), content=padded({}, main.MAX_BODY_SIZE + 1))),
+    "body-in-chunks-too-large": (413, lambda api, user: api.post(
+        "/api/profile", headers=json_headers(user), content=in_chunks(main.MAX_BODY_SIZE + 1))),
+}
+
+
+@pytest.mark.parametrize("status_code, ask", PAGES_AND_FILES.values(), ids=PAGES_AND_FILES)
+def test_pages_and_files_are_checked_for_a_newer_copy_before_each_use(api, alice, status_code, ask):
+    # Otherwise a browser could keep using a copy for a while after an update
+    # without asking, and run a new page with an old script
+    response = ask(api, alice)
+    assert response.status_code == status_code
+    assert response.headers["cache-control"] == "no-cache"
+
+
+def test_an_unchanged_file_is_not_sent_again(api):
+    first = api.get("/static/app.js")
+    again = api.get("/static/app.js", headers={"If-None-Match": first.headers["etag"]})
+    assert again.status_code == 304
+    assert again.content == b""
+    assert again.headers["cache-control"] == "no-cache"
+    assert {name: again.headers.get(name) for name in SECURITY_HEADERS} == SECURITY_HEADERS
+
+
+@pytest.mark.parametrize("status_code, ask", API_ANSWERS.values(), ids=API_ANSWERS)
+def test_api_answers_and_the_config_are_never_stored(api, alice, status_code, ask):
+    response = ask(api, alice)
+    assert response.status_code == status_code
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("status_code, ask", [*PAGES_AND_FILES.values(), *API_ANSWERS.values()],
+                         ids=[*PAGES_AND_FILES, *API_ANSWERS])
+def test_every_answer_limits_what_other_sites_can_do_with_it(api, alice, status_code, ask):
+    response = ask(api, alice)
+    assert response.status_code == status_code
+    assert {name: response.headers.get(name) for name in SECURITY_HEADERS} == SECURITY_HEADERS
+
+
+def test_a_server_error_gets_the_headers_too(alice, monkeypatch):
+    # FastAPI answers a server error outside any middleware that the app adds
+    # in the usual way, so this answer needs the headers added around all of it
+    def fail(user_id):
+        raise RuntimeError("an error that the app does not expect")
+
+    monkeypatch.setattr(main, "get_profile", fail)
+    response = TestClient(main.app, raise_server_exceptions=False).get("/api/profile", headers=alice.headers)
+    assert response.status_code == 500
+    assert response.headers["cache-control"] == "no-store"
+    assert {name: response.headers.get(name) for name in SECURITY_HEADERS} == SECURITY_HEADERS
+
+
+def test_a_header_that_a_route_sets_itself_is_kept():
+    async def route(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(b"cache-control", b"max-age=60"), (b"x-frame-options", b"SAMEORIGIN")]})
+        await send({"type": "http.response.body", "body": b"kept"})
+
+    response = TestClient(main.AddResponseHeaders(route)).get("/static/app.js")
+    assert response.headers["cache-control"] == "max-age=60"
+    assert response.headers["x-frame-options"] == "SAMEORIGIN"
+    assert response.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+
+
+def test_an_answer_that_leaves_out_its_headers_gets_them_too():
+    async def route(scope, receive, send):
+        # ASGI lets an answer leave out its headers
+        await send({"type": "http.response.start", "status": 204})
+        await send({"type": "http.response.body", "body": b""})
+
+    response = TestClient(main.AddResponseHeaders(route)).get("/api/profile")
+    assert response.status_code == 204
+    assert response.headers["cache-control"] == "no-store"
+    assert {name: response.headers.get(name) for name in SECURITY_HEADERS} == SECURITY_HEADERS
+
+
+def test_answers_under_a_path_prefix_are_told_apart_like_the_routes_do(alice):
+    # A server can put a prefix in front of every path, as uvicorn does with
+    # --root-path, and the routes match the path without it
+    client = TestClient(main.app, root_path="/prefix")
+    profile = client.get("/prefix/api/profile", headers=alice.headers)
+    assert (profile.status_code, profile.headers["cache-control"]) == (200, "no-store")
+    config = client.get("/prefix/config")
+    assert (config.status_code, config.headers["cache-control"]) == (200, "no-store")
+    page = client.get("/prefix/swipe")
+    assert (page.status_code, page.headers["cache-control"]) == (200, "no-cache")
 
 
 @pytest.mark.parametrize("path, body", [

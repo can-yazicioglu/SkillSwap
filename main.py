@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import AfterValidator, BaseModel, ValidationInfo, field_validator
 from pydantic_core import PydanticCustomError
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from supabase import AuthRetryableError
 
@@ -39,7 +40,87 @@ TEMPLATES_DIR = BASE_DIR / "frontend" / "templates"
 # it, even written in the longest form that JSON has.
 MAX_BODY_SIZE = 256 * 1024
 
-app = FastAPI(max_body_size=MAX_BODY_SIZE)
+# Every answer from the app gets these headers, which limit what other sites
+# can do with it.
+SECURITY_HEADERS = {
+    # A browser runs a script or applies a stylesheet only when it was sent as one
+    "x-content-type-options": "nosniff",
+    # Other sites cannot show the pages in a frame, where a page of theirs could
+    # hide buttons such as Like, Unmatch or Report under its own content and
+    # trick someone into clicking them. Recent browsers keep the storage of a
+    # page framed by another site apart, so such a frame starts signed out, but
+    # older browsers do not, and neither does a frame in a page of the same
+    # site, such as another subdomain. X-Frame-Options does the same as
+    # frame-ancestors in browsers that only know the older header. A <base>
+    # element cannot change where the pages load their scripts from, forms can
+    # only be sent to the app, and plugins cannot run. The policy does not limit
+    # scripts, styles or connections. One that does would have to allow
+    # supabase-js from esm.sh, the Supabase project and the inline style
+    # attributes in the pages.
+    "x-frame-options": "DENY",
+    "content-security-policy": "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+    # Other sites get only the app's origin, never paths and queries such as
+    # /chat?username=..., also from older browsers whose default sent them.
+    # Current browsers do this by default. Supabase Auth needs the origin to
+    # send people back to the app from the sign-up email, since the sign-up
+    # page names no address for that.
+    "referrer-policy": "strict-origin-when-cross-origin",
+}
+
+
+class AddResponseHeaders:
+    """Adds the caching and security headers to every answer.
+
+    A browser may keep pages and files, but asks before each use whether they
+    changed, and StaticFiles answers that question for an unchanged file with
+    304 Not Modified. Without this, a browser could keep using a page, script or
+    stylesheet for a while after an update without asking, and run a new page
+    with an old script. API answers hold profiles and messages, so neither
+    they nor /config are stored at all. A header that a route set itself is
+    kept.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        # The routes see the path without a prefix that the server adds in
+        # front of it, such as uvicorn's --root-path
+        path = scope["path"]
+        root_path = scope.get("root_path", "")
+        if root_path and path.startswith(root_path + "/"):
+            path = path[len(root_path):]
+        stored = path not in ("/api", "/config") and not path.startswith("/api/")
+        added = {"cache-control": "no-cache" if stored else "no-store", **SECURITY_HEADERS}
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                # ASGI lets an answer leave out its headers
+                message.setdefault("headers", [])
+                headers = MutableHeaders(scope=message)
+                for name, value in added.items():
+                    headers.setdefault(name, value)
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+class SkillSwapApp(FastAPI):
+    """FastAPI with the headers added around all of its middleware.
+
+    FastAPI answers a body whose declared size is over its limit, and a server
+    error, from middleware outside any that add_middleware adds, so the headers
+    would be missing from those answers.
+    """
+
+    def build_middleware_stack(self):
+        return AddResponseHeaders(super().build_middleware_stack())
+
+
+app = SkillSwapApp(max_body_size=MAX_BODY_SIZE)
 security = HTTPBearer()
 
 
