@@ -1,4 +1,4 @@
-import { api, requireLogin } from './app.js';
+import { api, readDatabaseTime, requireLogin } from './app.js';
 import { reportUser } from './report.js';
 import { confirmUnmatch, endMatch, focusUnlessMoved } from './unmatch.js';
 
@@ -110,11 +110,6 @@ function createMessageBubble(content, timeString, isMine) {
     return messageDiv;
 }
 
-// A time as the database writes it, such as 2026-03-01T08:30:00.25+00:00. Its
-// offset from UTC can have seconds, which Date.parse cannot read, and its
-// fraction of a second has up to six digits, where Date.parse keeps three.
-const DATABASE_TIME = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?([+-])(\d{2}):(\d{2})(?::(\d{2}))?$/;
-
 // Where a message goes in the order the server sends messages in: by the time
 // they were sent, to the microsecond as the database keeps it, then by id.
 // -infinity comes first, then the times the page can read, then the others,
@@ -124,14 +119,8 @@ function sentOrder(message) {
     const sentAt = message.sent_at;
     if (sentAt === null || sentAt === undefined) return { rank: 3, time: NaN, micros: 0 };
     if (sentAt === '-infinity') return { rank: 0, time: NaN, micros: 0 };
-    const parts = typeof sentAt === 'string' ? DATABASE_TIME.exec(sentAt) : null;
-    const wholeSeconds = parts ? Date.parse(`${parts[1]}Z`) : NaN;
-    if (Number.isNaN(wholeSeconds)) return { rank: 2, time: NaN, micros: 0 };
-    const [, , fraction = '', sign, hours, minutes, seconds = '0'] = parts;
-    const offset = ((Number(hours) * 60 + Number(minutes)) * 60 + Number(seconds)) * 1000;
-    const digits = fraction.padEnd(6, '0');
-    const time = wholeSeconds - (sign === '-' ? -offset : offset) + Number(digits.slice(0, 3));
-    return { rank: 1, time, micros: Number(digits.slice(3, 6)) };
+    const moment = readDatabaseTime(sentAt);
+    return moment ? { rank: 1, ...moment } : { rank: 2, time: NaN, micros: 0 };
 }
 
 function comesBefore(a, b) {

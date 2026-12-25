@@ -222,6 +222,27 @@ function isValidPassword(password) {
   return password && password.length >= 6;
 }
 
+// --- Times from the database ---
+
+// A time as the database writes it, such as 2026-03-01T08:30:00.25+00:00. Its
+// offset from UTC can have seconds, which Date.parse cannot read, and its
+// fraction of a second has up to six digits, where Date.parse keeps three.
+const DATABASE_TIME = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?([+-])(\d{2}):(\d{2})(?::(\d{2}))?$/;
+
+// Reads a time the database wrote: time is in milliseconds since 1970, and
+// micros are the microseconds after it. It returns null for a missing time and
+// for others the page cannot read, such as infinity.
+function readDatabaseTime(value) {
+  const parts = typeof value === "string" ? DATABASE_TIME.exec(value) : null;
+  const wholeSeconds = parts ? Date.parse(`${parts[1]}Z`) : NaN;
+  if (Number.isNaN(wholeSeconds)) return null;
+  const [, , fraction = "", sign, hours, minutes, seconds = "0"] = parts;
+  const offset = ((Number(hours) * 60 + Number(minutes)) * 60 + Number(seconds)) * 1000;
+  const digits = fraction.padEnd(6, "0");
+  const time = wholeSeconds - (sign === "-" ? -offset : offset) + Number(digits.slice(0, 3));
+  return { time, micros: Number(digits.slice(3, 6)) };
+}
+
 // --- Auto-initialisation ---
 
 setActiveNavLink()
@@ -251,4 +272,4 @@ window.redirectIfLoggedIn = redirectIfLoggedIn;
 window.logout = logout;
 window.toggleMobileNav = toggleMobileNav;
 
-export { api, requireLogin };
+export { api, readDatabaseTime, requireLogin };
