@@ -191,6 +191,119 @@ begin
     end;
 end $$;
 
+-- Each match keeps the id of the newest message between its two users, sent
+-- either way. Messages without a sender or a receiver belong to no match.
+insert into messages (sender_id, receiver_id, content)
+values ('00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000b2', 'Alice to Bob');
+insert into messages (sender_id, receiver_id, content) values
+    ('00000000-0000-4000-8000-0000000000b2', '00000000-0000-4000-8000-0000000000a1', 'Bob to Alice'),
+    ('00000000-0000-4000-8000-0000000000b2', null, 'Bob to nobody');
+insert into messages (sender_id, receiver_id, content)
+values (null, '00000000-0000-4000-8000-0000000000a1', 'Nobody to Alice');
+
+do $$
+declare
+    alice constant uuid := '00000000-0000-4000-8000-0000000000a1';
+    bob constant uuid := '00000000-0000-4000-8000-0000000000b2';
+begin
+    assert (select last_message_id from matches where user1_id = alice and user2_id = bob)
+        = (select id from messages where content = 'Bob to Alice'),
+        'a match does not keep the newest message between its users';
+    assert col_description('public.matches'::regclass,
+                           (select attnum from pg_attribute
+                            where attrelid = 'public.matches'::regclass and attname = 'last_message_id'))
+        = 'The id of the newest message between the two users, kept up to date by the on_match_created, '
+          'on_message_created, on_message_deleted and on_messages_truncated triggers. Null when they have none.',
+        'the last_message_id column does not say what it holds';
+end $$;
+
+-- Deleting an older message changes nothing, and deleting the newest one
+-- gives the match the newest message left, or none
+delete from messages where content = 'Nobody to Alice';
+delete from messages where content = 'Alice to Bob';
+
+do $$
+declare
+    alice constant uuid := '00000000-0000-4000-8000-0000000000a1';
+    bob constant uuid := '00000000-0000-4000-8000-0000000000b2';
+begin
+    assert (select last_message_id from matches where user1_id = alice and user2_id = bob)
+        = (select id from messages where content = 'Bob to Alice'),
+        'deleting an older message changed the last message of a match';
+end $$;
+
+insert into messages (sender_id, receiver_id, content)
+values ('00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000b2', 'Alice to Bob again');
+delete from messages where content = 'Alice to Bob again';
+
+do $$
+declare
+    alice constant uuid := '00000000-0000-4000-8000-0000000000a1';
+    bob constant uuid := '00000000-0000-4000-8000-0000000000b2';
+begin
+    assert (select last_message_id from matches where user1_id = alice and user2_id = bob)
+        = (select id from messages where content = 'Bob to Alice'),
+        'deleting the newest message did not give the match the one before it';
+end $$;
+
+delete from messages where content = 'Bob to Alice';
+
+do $$
+begin
+    assert (select last_message_id from matches where user1_id = '00000000-0000-4000-8000-0000000000a1'
+            and user2_id = '00000000-0000-4000-8000-0000000000b2') is null,
+        'deleting the only message left the match with a last message';
+end $$;
+
+-- One statement can delete several messages, the newest among them
+insert into messages (sender_id, receiver_id, content) values
+    ('00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000b2', 'First'),
+    ('00000000-0000-4000-8000-0000000000b2', '00000000-0000-4000-8000-0000000000a1', 'Second'),
+    ('00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000b2', 'Third');
+delete from messages where content in ('Second', 'Third');
+
+do $$
+begin
+    assert (select last_message_id from matches where user1_id = '00000000-0000-4000-8000-0000000000a1'
+            and user2_id = '00000000-0000-4000-8000-0000000000b2') = (select id from messages where content = 'First'),
+        'deleting the two newest messages at once did not give the match the one before them';
+end $$;
+
+-- Emptying the table leaves no match with a last message, and a message saved
+-- after it becomes the last one, also when its id starts again from 1
+truncate messages restart identity;
+
+do $$
+begin
+    assert not exists (select 1 from matches where last_message_id is not null),
+        'a match kept a last message after all messages were deleted';
+end $$;
+
+insert into messages (sender_id, receiver_id, content)
+values ('00000000-0000-4000-8000-0000000000b2', '00000000-0000-4000-8000-0000000000a1', 'Bob to Alice again');
+
+do $$
+begin
+    assert (select last_message_id from matches where user1_id = '00000000-0000-4000-8000-0000000000a1'
+            and user2_id = '00000000-0000-4000-8000-0000000000b2')
+        = (select id from messages where content = 'Bob to Alice again'),
+        'a message saved after all others were deleted is not the last one of its match';
+end $$;
+
+-- A match made again by hand starts with the newest message the two have
+delete from matches where user1_id = '00000000-0000-4000-8000-0000000000a1'
+    and user2_id = '00000000-0000-4000-8000-0000000000b2';
+insert into matches (user1_id, user2_id)
+values ('00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000b2');
+
+do $$
+begin
+    assert (select last_message_id from matches where user1_id = '00000000-0000-4000-8000-0000000000a1'
+            and user2_id = '00000000-0000-4000-8000-0000000000b2')
+        = (select id from messages where content = 'Bob to Alice again'),
+        'a match made again does not start with the newest message of the two';
+end $$;
+
 -- Deleting an account removes its profile and everything that refers to it,
 -- except the reports it sent, which stay without the account
 insert into user_skills (user_id, skill_id, type)
@@ -285,9 +398,16 @@ begin
     assert (select count(*) from reports) = 3, 'running schema.sql again changed the reports';
     assert (select count(*) from pg_indexes where schemaname = 'public' and tablename = 'reports') = 3,
         'running schema.sql again duplicated an index of the reports';
+    assert (select count(*) from pg_indexes where schemaname = 'public' and tablename = 'messages') = 2,
+        'running schema.sql again duplicated an index of the messages';
     assert (select count(*) from pg_trigger
-            where tgname in ('on_auth_user_created', 'on_swipe_created', 'on_report_created')) = 3,
+            where tgname in ('on_auth_user_created', 'on_swipe_created', 'on_report_created', 'on_match_created',
+                             'on_message_created', 'on_message_deleted', 'on_messages_truncated')) = 7,
         'running schema.sql again duplicated a trigger';
+    assert (select last_message_id from matches where user1_id = '00000000-0000-4000-8000-0000000000a1'
+            and user2_id = '00000000-0000-4000-8000-0000000000b2')
+        = (select id from messages where content = 'Bob to Alice again'),
+        'running schema.sql again changed the last message of a match';
 end $$;
 
 insert into auth.users (id, email, raw_user_meta_data)

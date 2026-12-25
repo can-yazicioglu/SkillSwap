@@ -1,7 +1,16 @@
 """The swipe queue, likes and passes, and mutual matches, through the API."""
+import dataclasses
 import uuid
 
+import pytest
+from fastapi.testclient import TestClient
+from postgrest.exceptions import APIError
+
 import backend.database as database
+import fake_supabase
+import main
+from fake_supabase import PostgrestError
+from test_messages import send
 
 
 def next_card(api, user):
@@ -43,6 +52,21 @@ def queue_order(api, user):
         order.append(card["username"])
         assert swipe(api, user, card["id"], "pass").status_code == 200
     return order
+
+
+def listed(api, user):
+    """The usernames in the user's matches list, newest match first, or None when there are none.
+
+    It also checks that the entries with each match's last message name the same people.
+    """
+    response = api.get("/api/matches", headers=user.headers)
+    assert response.status_code == 200
+    body = response.json()
+    if body is None:
+        return None
+    assert set(body) == {"usernames", "matches"}
+    assert sorted(entry["username"] for entry in body["matches"]) == sorted(body["usernames"])
+    return body["usernames"]
 
 
 def test_queue_skips_yourself_and_everyone_already_swiped(api, alice, bob, carol):
@@ -290,8 +314,8 @@ def test_mutual_like_creates_one_match_listed_for_both_users(api, fake, alice, b
 
     [match] = fake.rows("matches")
     assert (match["user1_id"], match["user2_id"]) == tuple(sorted([alice.id, bob.id]))
-    assert api.get("/api/matches", headers=alice.headers).json() == {"usernames": ["bob"]}
-    assert api.get("/api/matches", headers=bob.headers).json() == {"usernames": ["alice"]}
+    assert listed(api, alice) == ["bob"]
+    assert listed(api, bob) == ["alice"]
     assert database.are_matched(alice.id, bob.id)
     assert database.are_matched(bob.id, alice.id)
 
@@ -309,9 +333,8 @@ def test_matches_list_every_partner(api, alice, bob, carol):
     for other in (bob, carol):
         assert swipe(api, alice, other.id, "like").status_code == 200
         assert swipe(api, other, alice.id, "like").status_code == 200
-    usernames = api.get("/api/matches", headers=alice.headers).json()["usernames"]
-    assert sorted(usernames) == ["bob", "carol"]
-    assert api.get("/api/matches", headers=bob.headers).json() == {"usernames": ["alice"]}
+    assert sorted(listed(api, alice)) == ["bob", "carol"]
+    assert listed(api, bob) == ["alice"]
 
 
 def test_matches_list_hundreds_of_partners_newest_first(api, fake, alice):
@@ -321,8 +344,7 @@ def test_matches_list_hundreds_of_partners_newest_first(api, fake, alice):
     for partner in partners:
         add_swipes(fake, alice, [partner], "like")
         fake.insert("swipes", {"swiper_id": partner, "swiped_id": alice.id, "direction": "like"})
-    usernames = api.get("/api/matches", headers=alice.headers).json()["usernames"]
-    assert usernames == [f"user{number}" for number in range(449, -1, -1)]
+    assert listed(api, alice) == [f"user{number}" for number in range(449, -1, -1)]
 
 
 def test_matches_list_reads_every_page_of_matches(api, fake, alice, monkeypatch):
@@ -332,8 +354,7 @@ def test_matches_list_reads_every_page_of_matches(api, fake, alice, monkeypatch)
     partners = add_people(fake, 5)
     for partner in reversed(partners):
         fake.insert("matches", {"user1_id": min(alice.id, partner), "user2_id": max(alice.id, partner)})
-    usernames = api.get("/api/matches", headers=alice.headers).json()["usernames"]
-    assert usernames == ["user0", "user1", "user2", "user3", "user4"]
+    assert listed(api, alice) == ["user0", "user1", "user2", "user3", "user4"]
 
 
 def test_matches_saved_by_older_versions_do_not_break_the_list(api, fake, alice, bob, carol):
@@ -344,8 +365,249 @@ def test_matches_saved_by_older_versions_do_not_break_the_list(api, fake, alice,
     fake.insert("matches", {"user1_id": bob.id, "user2_id": alice.id})
     fake.insert("matches", {"user1_id": None, "user2_id": alice.id})
     fake.insert("matches", {"user1_id": alice.id, "user2_id": alice.id})
-    assert api.get("/api/matches", headers=alice.headers).json() == {"usernames": ["bob"]}
-    assert api.get("/api/matches", headers=carol.headers).json() is None
+    assert listed(api, alice) == ["bob"]
+    assert listed(api, carol) is None
+
+
+def matches_list(api, user):
+    response = api.get("/api/matches", headers=user.headers)
+    assert response.status_code == 200
+    return response.json()["matches"]
+
+
+def add_match(fake, user, other, matched_at=None):
+    row = {"user1_id": min(user.id, other.id), "user2_id": max(user.id, other.id)}
+    if matched_at is not None:
+        row["created_at"] = matched_at
+    return fake.insert("matches", row)
+
+
+def add_message(fake, sender, receiver, content, sent_at=None):
+    row = {"sender_id": sender.id, "receiver_id": receiver.id, "content": content}
+    if sent_at is not None:
+        row["sent_at"] = sent_at
+    return fake.insert("messages", row)
+
+
+def test_matches_list_shows_the_last_message_of_each_conversation(api, fake, alice, bob, carol):
+    dan = fake.add_user("dan@example.com", "dan")
+    for other in (bob, carol, dan):
+        assert swipe(api, alice, other.id, "like").status_code == 200
+        assert swipe(api, other, alice.id, "like").status_code == 200
+    assert send(api, alice, "bob", "Hi Bob").status_code == 200
+    assert send(api, bob, "alice", "  Hello Alice!\n\nGuitar on   Friday?  ").status_code == 200
+    assert send(api, alice, "dan", "See you at the library").status_code == 200
+    times = {row["user1_id"] if row["user1_id"] != alice.id else row["user2_id"]: row["created_at"]
+             for row in fake.rows("matches")}
+    [hello] = fake.rows("messages", sender_id=bob.id)
+    [library] = fake.rows("messages", receiver_id=dan.id)
+
+    response = api.get("/api/matches", headers=alice.headers).json()
+    # The usernames come newest match first, as before
+    assert response["usernames"] == ["dan", "carol", "bob"]
+    # The matches come most recent conversation first, with the last message
+    # on one line, and a match without messages counts from when it was made
+    assert response["matches"] == [
+        {"username": "dan", "matched_at": times[dan.id], "last_message": {
+            "id": library["id"], "preview": "See you at the library", "sent_at": library["sent_at"], "you": 1}},
+        {"username": "bob", "matched_at": times[bob.id], "last_message": {
+            "id": hello["id"], "preview": "Hello Alice! Guitar on Friday?", "sent_at": hello["sent_at"], "you": 0}},
+        {"username": "carol", "matched_at": times[carol.id], "last_message": None},
+    ]
+    # For Bob the last message is the one he sent
+    assert matches_list(api, bob) == [{"username": "alice", "matched_at": times[bob.id], "last_message": {
+        "id": hello["id"], "preview": "Hello Alice! Guitar on Friday?", "sent_at": hello["sent_at"], "you": 1}}]
+
+
+def test_a_new_message_brings_its_conversation_to_the_top(api, fake, alice, bob, carol):
+    dan = fake.add_user("dan@example.com", "dan")
+    for other in (bob, carol, dan):
+        add_match(fake, alice, other)
+    add_message(fake, alice, carol, "First")
+    assert [match["username"] for match in matches_list(api, alice)] == ["carol", "dan", "bob"]
+    add_message(fake, bob, alice, "Are you free tomorrow?")
+    assert [match["username"] for match in matches_list(api, alice)] == ["bob", "carol", "dan"]
+    # A match made after the last message comes before it
+    eve = fake.add_user("eve@example.com", "eve")
+    add_match(fake, alice, eve)
+    assert [match["username"] for match in matches_list(api, alice)] == ["eve", "bob", "carol", "dan"]
+
+
+def test_a_match_made_again_shows_its_last_message_and_counts_from_when_it_was_made(api, fake, alice, bob, carol):
+    # Bob and Alice wrote to each other before their match ended, and the
+    # match was made again in the dashboard after Carol's last message
+    add_match(fake, alice, carol, "2026-03-01T08:00:00+00:00")
+    add_message(fake, bob, alice, "See you", "2026-02-01T09:00:00+00:00")
+    add_message(fake, carol, alice, "Good morning", "2026-03-01T09:00:00+00:00")
+    add_match(fake, alice, bob, "2026-03-01T10:00:00+00:00")
+    assert [(match["username"], match["last_message"]["preview"]) for match in matches_list(api, alice)] == [
+        ("bob", "See you"), ("carol", "Good morning")]
+
+
+def test_conversations_are_ordered_by_time_whatever_the_offset(api, fake, alice, bob, carol):
+    dan = fake.add_user("dan@example.com", "dan")
+    eve = fake.add_user("eve@example.com", "eve")
+    for other in (bob, carol, dan, eve):
+        add_match(fake, alice, other, "2026-03-01T10:00:00+00:00")
+    # 11:30 in India is 06:00 UTC, before the matches. 09:00 in New York is
+    # 14:00 UTC, and the time with microseconds is a little later.
+    add_message(fake, bob, alice, "Early", "2026-03-01T11:30:00+05:30")
+    add_message(fake, carol, alice, "Late", "2026-03-01T09:00:00-05:00")
+    add_message(fake, dan, alice, "Later", "2026-03-01T14:00:00.000001+00:00")
+    # Bob's message is older than his match, so the match time counts, the
+    # same as for Eve, who has no messages. Among equal times the newest match
+    # comes first.
+    assert [match["username"] for match in matches_list(api, alice)] == ["dan", "carol", "eve", "bob"]
+
+
+def test_matches_without_a_time_come_last(api, fake, alice, bob, carol):
+    dan = fake.add_user("dan@example.com", "dan")
+    eve = fake.add_user("eve@example.com", "eve")
+    add_match(fake, alice, bob, "2026-03-01T10:00:00+00:00")
+    # A match saved by hand without a time, and others whose times Python
+    # cannot read, count as older than any match with a time
+    for other in (carol, dan, eve):
+        fake.update("matches", {"created_at": None}, id=add_match(fake, alice, other)["id"])
+    add_message(fake, dan, alice, "From the far future", "infinity")
+    add_message(fake, eve, alice, "From long ago", "-infinity")
+    entries = matches_list(api, alice)
+    assert [match["username"] for match in entries] == ["bob", "eve", "dan", "carol"]
+    assert [match["last_message"]["preview"] for match in entries[1:3]] == ["From long ago", "From the far future"]
+
+
+@pytest.mark.parametrize("content, preview", [
+    ("Short", "Short"),
+    ("  Two\n\nlines\tand\u00a0spaces\u2028 ", "Two lines and spaces"),
+    ("x" * 100, "x" * 100),
+    ("x" * 101, "x" * 100 + "\u2026"),
+    # The cut comes at the last space that keeps at least half
+    (" ".join(["word"] * 40), " ".join(["word"] * 20) + "\u2026"),
+    ("a" * 100 + " " + "b" * 50, "a" * 100 + "\u2026"),
+    ("a" * 60 + " " + "b" * 39 + " " + "c" * 10, "a" * 60 + " " + "b" * 39 + "\u2026"),
+    ("a" * 50 + " " + "b" * 60, "a" * 50 + "\u2026"),
+    ("a" * 49 + " " + "b" * 60, "a" * 49 + " " + "b" * 50 + "\u2026"),
+    ("Link: https://example.com/" + "a" * 200, "Link: https://example.com/" + "a" * 74 + "\u2026"),
+    # A cut never shows a part of an accented letter, an emoji or a flag
+    ("x" * 99 + "e\u0301" + "x" * 10, "x" * 99 + "\u2026"),
+    ("x" * 99 + "\U0001f44d\U0001f3fd" + "x" * 10, "x" * 99 + "\u2026"),
+    ("x" * 97 + "\U0001f468\u200d\U0001f469\u200d\U0001f467" + "x" * 10, "x" * 97 + "\u2026"),
+    ("x" * 97 + "\U0001f1ec\U0001f1e7" * 5, "x" * 97 + "\U0001f1ec\U0001f1e7\u2026"),
+    ("x" * 98 + "\U0001f1ec\U0001f1e7" * 5, "x" * 98 + "\U0001f1ec\U0001f1e7\u2026"),
+])
+def test_the_preview_is_one_line_of_at_most_100_characters(api, fake, alice, bob, content, preview):
+    add_match(fake, alice, bob)
+    add_message(fake, bob, alice, content)
+    [entry] = matches_list(api, alice)
+    assert entry["last_message"]["preview"] == preview
+
+
+def test_a_message_of_the_greatest_length_gets_a_short_preview(api, fake, alice, bob):
+    add_match(fake, alice, bob)
+    content = ("Hello there " * 200)[:main.MAX_MESSAGE_LENGTH]
+    assert send(api, bob, "alice", content).status_code == 200
+    [entry] = matches_list(api, alice)
+    # The ninth "Hello" would end after 101 characters
+    assert entry["last_message"]["preview"] == ("Hello there " * 8).strip() + "\u2026"
+
+
+def test_matches_list_reads_the_last_messages_of_hundreds_of_conversations(api, fake, alice, monkeypatch):
+    # The ids of the last messages go into the URL of a request, and an id can
+    # have 19 digits, so they are read 200 at a time to stay under the 16 KB limit
+    reads = []
+    answer = fake._rest
+
+    def record_reads(request, table_name):
+        if table_name == "messages":
+            reads.append(request.url.params["id"])
+        return answer(request, table_name)
+
+    monkeypatch.setattr(fake, "_rest", record_reads)
+    partners = add_people(fake, 450)
+    for number, partner in enumerate(partners):
+        fake.insert("matches", {"user1_id": min(alice.id, partner), "user2_id": max(alice.id, partner)})
+        fake.insert("messages", {"sender_id": partner, "receiver_id": alice.id, "content": f"Message {number}"})
+    entries = matches_list(api, alice)
+    assert [entry["username"] for entry in entries] == [f"user{number}" for number in range(449, -1, -1)]
+    assert [entry["last_message"]["preview"] for entry in entries] == [
+        f"Message {number}" for number in range(449, -1, -1)]
+    assert [len(ids.removeprefix("in.(").split(",")) for ids in reads] == [200, 200, 50]
+
+
+def test_matches_list_reads_every_last_message_when_reads_return_few_rows(api, fake, alice, monkeypatch):
+    fake.max_rows = 2
+    monkeypatch.setattr(database, "PAGE_SIZE", 2)
+    partners = add_people(fake, 5)
+    for number, partner in enumerate(partners):
+        fake.insert("matches", {"user1_id": min(alice.id, partner), "user2_id": max(alice.id, partner)})
+        fake.insert("messages", {"sender_id": alice.id, "receiver_id": partner, "content": f"To {number}"})
+    entries = matches_list(api, alice)
+    assert [(entry["username"], entry["last_message"]["preview"]) for entry in entries] == [
+        (f"user{number}", f"To {number}") for number in range(4, -1, -1)]
+
+
+def test_the_last_message_is_only_ever_one_between_the_two(api, fake, alice, bob, carol):
+    bob_match = add_match(fake, alice, bob)
+    carol_match = add_match(fake, alice, carol)
+    add_message(fake, alice, bob, "For Bob")
+    for_carol = add_message(fake, alice, carol, "For Carol")
+    # Data changed by hand can name a message from another conversation, or
+    # one that no longer exists. Neither is shown.
+    fake.update("matches", {"last_message_id": for_carol["id"]}, id=bob_match["id"])
+    fake.update("matches", {"last_message_id": for_carol["id"] + 1}, id=carol_match["id"])
+    assert matches_list(api, alice) == [
+        {"username": "carol", "matched_at": carol_match["created_at"], "last_message": None},
+        {"username": "bob", "matched_at": bob_match["created_at"], "last_message": None},
+    ]
+
+
+@pytest.mark.parametrize("newer_row", ["none", "older message"])
+def test_a_pair_stored_both_ways_shows_its_newest_message_once(api, fake, alice, bob, newer_row):
+    fake.insert("matches", {"user1_id": alice.id, "user2_id": bob.id})
+    fake.insert("matches", {"user1_id": bob.id, "user2_id": alice.id})
+    hello = add_message(fake, alice, bob, "Hi")
+    answer = add_message(fake, bob, alice, "Hello")
+    # The triggers give both rows of the pair the newest message, but data
+    # changed by hand can leave the newer row with none or an older one
+    fake.update("matches", {"last_message_id": None if newer_row == "none" else hello["id"]}, user1_id=bob.id)
+    [entry] = matches_list(api, alice)
+    assert entry["last_message"]["id"] == answer["id"]
+
+
+def test_a_database_without_the_last_message_column_still_lists_matches(api, fake, alice, bob, carol, monkeypatch):
+    # A project set up with an older schema.sql has neither the column nor its
+    # triggers until it runs the upgrade
+    old_matches = dataclasses.replace(fake_supabase.SCHEMA["matches"], columns={
+        name: kind for name, kind in fake_supabase.SCHEMA["matches"].columns.items() if name != "last_message_id"})
+    monkeypatch.setitem(fake_supabase.SCHEMA, "matches", old_matches)
+    for other in (bob, carol):
+        assert swipe(api, alice, other.id, "like").status_code == 200
+        assert swipe(api, other, alice.id, "like").status_code == 200
+    assert send(api, bob, "alice", "Hi").status_code == 200
+    assert all("last_message_id" not in row for row in fake.rows("matches"))
+
+    response = api.get("/api/matches", headers=alice.headers).json()
+    times = {match["username"]: match["matched_at"] for match in response["matches"]}
+    assert response == {"usernames": ["carol", "bob"], "matches": [
+        {"username": "carol", "matched_at": times["carol"]}, {"username": "bob", "matched_at": times["bob"]}]}
+    assert times["carol"] > times["bob"]
+
+
+def test_other_errors_reading_matches_are_not_taken_for_an_older_database(fake, alice, bob, monkeypatch):
+    add_match(fake, alice, bob)
+    reads = []
+    answer = fake._rest
+
+    def refuse_matches(request, table_name):
+        if table_name == "matches":
+            reads.append(request.url.params["select"])
+            raise PostgrestError(400, "42501", "permission denied for table matches")
+        return answer(request, table_name)
+
+    monkeypatch.setattr(fake, "_rest", refuse_matches)
+    with pytest.raises(APIError) as caught:
+        TestClient(main.app).get("/api/matches", headers=alice.headers)
+    assert caught.value.code == "42501"
+    assert reads == ["id,user1_id,user2_id,created_at,last_message_id"]
 
 
 def test_swipe_needs_a_user_id_and_a_known_direction(api, fake, alice, bob):
@@ -400,8 +662,8 @@ def test_unmatching_ends_the_match_for_both_users(api, fake, alice, bob, carol):
     response = unmatch(api, bob, "alice")
     assert response.status_code == 200
     assert response.json() == {"success": True}
-    assert api.get("/api/matches", headers=alice.headers).json() == {"usernames": ["carol"]}
-    assert api.get("/api/matches", headers=bob.headers).json() is None
+    assert listed(api, alice) == ["carol"]
+    assert listed(api, bob) is None
     assert not database.are_matched(alice.id, bob.id)
     assert database.are_matched(alice.id, carol.id)
 
@@ -428,8 +690,8 @@ def test_unmatching_removes_a_pair_stored_both_ways(api, fake, alice, bob, carol
     fake.insert("matches", {"user1_id": carol.id, "user2_id": bob.id})
     assert unmatch(api, alice, "bob").status_code == 200
     assert [(row["user1_id"], row["user2_id"]) for row in fake.rows("matches")] == [(carol.id, bob.id)]
-    assert api.get("/api/matches", headers=alice.headers).json() is None
-    assert api.get("/api/matches", headers=bob.headers).json() == {"usernames": ["carol"]}
+    assert listed(api, alice) is None
+    assert listed(api, bob) == ["carol"]
 
 
 def test_unmatching_without_a_match_is_not_found(api, fake, alice, bob, carol):

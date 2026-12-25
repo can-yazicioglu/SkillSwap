@@ -9,8 +9,9 @@ backend/database.py makes: filters (eq, neq, comparisons, in, is.null, not
 and the or/and logic trees), select lists with many-to-one embedding,
 order, limit, offset, the max rows setting, single-row responses, inserts,
 updates and deletes.
-The tables, defaults, constraints and the match trigger mirror schema.sql,
-and the errors use the codes and HTTP statuses that PostgREST returns.
+The tables, defaults, constraints and the triggers on swipes, reports and
+messages mirror schema.sql, and the errors use the codes and HTTP statuses
+that PostgREST returns.
 Like Supabase's gateway, it fails a request whose URL and headers hold more
 than 16 KB with a 520 error.
 The app's API routes run in a thread pool, so requests can arrive at the same
@@ -94,7 +95,8 @@ SCHEMA = {
         checks={"direction": ("like", "pass")},
     ),
     "matches": Table(
-        columns={"id": "identity", "user1_id": "uuid", "user2_id": "uuid", "created_at": "timestamptz"},
+        columns={"id": "identity", "user1_id": "uuid", "user2_id": "uuid", "created_at": "timestamptz",
+                 "last_message_id": "bigint"},
         unique=(("id",), ("user1_id", "user2_id")),
         references={"user1_id": "profiles", "user2_id": "profiles"},
     ),
@@ -316,6 +318,7 @@ class FakeSupabase(httpx.BaseTransport):
                 raise UnsupportedRequest(f"deleting from {table_name} would need the on delete cascade rules")
             deleted = [row for row in self.tables[table_name] if selected(row)]
             self.tables[table_name] = [row for row in self.tables[table_name] if not selected(row)]
+            self._after_delete(table_name, deleted)
             return self._respond(request, 200, self._project(table_name, deleted, options.get("select", "*")))
 
         raise UnsupportedRequest(f"{request.method} {request.url.path}")
@@ -453,6 +456,7 @@ class FakeSupabase(httpx.BaseTransport):
             self._check_row(table_name, row, pending=prepared)
             prepared.append(row)
         for row in prepared:
+            self._before_insert(table_name, row)
             self.tables[table_name].append(row)
         for row in prepared:
             self._after_insert(table_name, row)
@@ -532,9 +536,18 @@ class FakeSupabase(httpx.BaseTransport):
                 name = f"{table_name}_pkey" if key == ("id",) else f"{table_name}_{'_'.join(key)}_key"
                 raise PostgrestError(409, "23505", f'duplicate key value violates unique constraint "{name}"')
 
+    def _before_insert(self, table_name: str, row: dict) -> None:
+        # Mirrors handle_new_match() in schema.sql: a match starts with the
+        # newest message the two have, which they do when it is made again.
+        if table_name == "matches" and "last_message_id" in SCHEMA["matches"].columns:
+            row["last_message_id"] = self._newest_message_id(row["user1_id"], row["user2_id"])
+
     def _after_insert(self, table_name: str, row: dict) -> None:
         if table_name == "reports":
             self._after_report(row)
+            return
+        if table_name == "messages":
+            self._after_message(row)
             return
         # Mirrors handle_new_swipe() in schema.sql: a like that is returned
         # creates one match, stored with the smaller user id first.
@@ -564,6 +577,42 @@ class FakeSupabase(httpx.BaseTransport):
             self._insert_all("swipes", [{"swiper_id": reporter, "swiped_id": reported, "direction": "pass"}])
         self.tables["matches"] = [match for match in self.tables["matches"]
                                   if {match["user1_id"], match["user2_id"]} != {reporter, reported}]
+
+    def _matches_of_message(self, message: dict) -> list[dict]:
+        """The matches between a message's sender and receiver, stored either way round."""
+        sender, receiver = message["sender_id"], message["receiver_id"]
+        if sender is None or receiver is None:
+            return []
+        return [match for match in self.tables["matches"]
+                if (match["user1_id"], match["user2_id"]) in ((sender, receiver), (receiver, sender))]
+
+    def _newest_message_id(self, first: str | None, second: str | None) -> int | None:
+        """The id of the newest message between two users, sent either way, or None without one."""
+        if first is None or second is None:
+            return None
+        return max((message["id"] for message in self.tables["messages"]
+                    if (message["sender_id"], message["receiver_id"]) in ((first, second), (second, first))),
+                   default=None)
+
+    def _after_message(self, row: dict) -> None:
+        # Mirrors handle_new_message() in schema.sql: each match of the two
+        # keeps the greatest message id. A database set up with an older
+        # schema.sql has neither the column nor the trigger.
+        if "last_message_id" not in SCHEMA["matches"].columns:
+            return
+        for match in self._matches_of_message(row):
+            if match["last_message_id"] is None or match["last_message_id"] < row["id"]:
+                match["last_message_id"] = row["id"]
+
+    def _after_delete(self, table_name: str, deleted: list[dict]) -> None:
+        # Mirrors handle_deleted_message() in schema.sql: a match whose newest
+        # message was deleted gets the newest one left.
+        if table_name != "messages" or "last_message_id" not in SCHEMA["matches"].columns:
+            return
+        for row in deleted:
+            for match in self._matches_of_message(row):
+                if match["last_message_id"] == row["id"]:
+                    match["last_message_id"] = self._newest_message_id(row["sender_id"], row["receiver_id"])
 
     def _now(self) -> str:
         self._clock += timedelta(seconds=1)

@@ -1,5 +1,6 @@
 import os
 import threading
+import unicodedata
 from datetime import datetime, timezone
 
 import httpx
@@ -25,6 +26,7 @@ supabase = create_client(
 # PostgreSQL error codes that PostgREST passes on in its error responses
 UNIQUE_VIOLATION = "23505"
 FOREIGN_KEY_VIOLATION = "23503"
+UNDEFINED_COLUMN = "42703"
 
 # Saving a profile takes several requests, and the API routes run in a thread
 # pool. Two saves of one profile at once, as after a double click on Save, could
@@ -313,27 +315,160 @@ def report_user(reporter_id: str, reported_username: str, reason: str, details: 
         raise
 
 
+# The matches list shows at most this many characters of each conversation's
+# last message, which can have up to 2,000, on one line
+PREVIEW_LENGTH = 100
+# Puts matches without a time after the others
+NO_TIME = (False, datetime.min.replace(tzinfo=timezone.utc))
+
+
+def is_regional_indicator(character: str) -> bool:
+    """Whether the character is one of the letters that make a flag in pairs."""
+    return "\U0001f1e6" <= character <= "\U0001f1ff"
+
+
+def splits_a_character(text: str, end: int) -> bool:
+    """Whether the cut text[:end] would show only a part of what people see as one character.
+
+    Accents, emoji skin tones, emoji joined with a zero width joiner, such as
+    families, and flags are made of several characters.
+    """
+    before, after = text[end - 1], text[end]
+    if (before == "\u200d" or after == "\u200d" or unicodedata.category(after).startswith("M")
+            or "\U0001f3fb" <= after <= "\U0001f3ff" or "\U000e0020" <= after <= "\U000e007f"):
+        return True
+    if not is_regional_indicator(after):
+        return False
+    letters = 0
+    while letters < end and is_regional_indicator(text[end - 1 - letters]):
+        letters += 1
+    return letters % 2 == 1
+
+
+def message_preview(content: str) -> str:
+    """The message on one line, cut after at most PREVIEW_LENGTH characters with an ellipsis.
+
+    Every run of white space becomes one space. A cut comes at a space when one
+    keeps at least half of the length, so it does not end in the middle of a
+    word. Any other cut keeps emoji, flags and letters with accents whole.
+    """
+    text = " ".join(content.split())
+    if len(text) <= PREVIEW_LENGTH:
+        return text
+    cut = text.rfind(" ", 0, PREVIEW_LENGTH + 1)
+    if cut < PREVIEW_LENGTH // 2:
+        cut = PREVIEW_LENGTH
+        while cut > 1 and splits_a_character(text, cut):
+            cut -= 1
+    return text[:cut] + "\u2026"
+
+
+def moment(time):
+    """The moment a time from the database stands for, or None for no time and times Python cannot read.
+
+    -infinity and infinity are among the times it cannot read.
+    """
+    try:
+        parsed = datetime.fromisoformat(time)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def last_activity(match: dict) -> tuple:
+    """Sort key for the later of a match's own time and its last message's, matches without either last."""
+    times = [moment(match["matched_at"])]
+    if match.get("last_message"):
+        times.append(moment(match["last_message"]["sent_at"]))
+    known = [time for time in times if time is not None]
+    return (True, max(known)) if known else NO_TIME
+
+
+def last_message(message, user_id: str, partner: str):
+    """The last message of a conversation as the matches list shows it, or None if there is none.
+
+    The id kept on the match can name a message that was deleted in the
+    meantime, or one from another conversation in data changed by hand. Neither
+    is shown.
+    """
+    if message is None or {message["sender_id"], message["receiver_id"]} != {user_id, partner}:
+        return None
+    return {
+        "id": message["id"],
+        "preview": message_preview(message["content"]),
+        "sent_at": message["sent_at"],
+        "you": 1 if message["sender_id"] == user_id else 0,
+    }
+
+
 def get_matches(user_id: str):
-    """Returns the usernames of everyone the user has matched with, newest match first, or None if there are none."""
+    """Returns everyone the user has matched with, or None if there are none.
+
+    "usernames" lists their usernames, newest match first. "matches" lists each
+    of them with the time of the match and the last message of the
+    conversation, or None when it has none. It comes most recent conversation
+    first, by the later of the two times. A database set up with an older
+    schema.sql has no last_message_id column until the upgrade in the README
+    is run. Until then the entries have no last message and come newest match first.
+    """
     either = f"user1_id.eq.{user_id},user2_id.eq.{user_id}"
-    matches = rows_in_pages(lambda: supabase.table("matches").select("id,user1_id,user2_id").or_(either))
-    partners = [row["user2_id"] if row["user1_id"] == user_id else row["user1_id"] for row in matches]
+
+    def read_matches(columns):
+        return list(rows_in_pages(lambda: supabase.table("matches").select(columns).or_(either)))
+
+    try:
+        matches = read_matches("id,user1_id,user2_id,created_at,last_message_id")
+        knows_last_messages = True
+    except APIError as error:
+        if error.code != UNDEFINED_COLUMN:
+            raise
+        matches = read_matches("id,user1_id,user2_id,created_at")
+        knows_last_messages = False
+
     # Each partner once, from the newest match. A match without a partner, which
     # the schema allows, is left out. So is a self-match, which older versions
     # made when someone liked their own profile.
-    partners = list(dict.fromkeys(partner for partner in reversed(partners)
-                                  if partner is not None and partner != user_id))
+    newest_match = {}
+    last_message_ids = {}
+    for row in reversed(matches):
+        partner = row["user2_id"] if row["user1_id"] == user_id else row["user1_id"]
+        if partner is None or partner == user_id:
+            continue
+        newest_match.setdefault(partner, row)
+        # The schema allows a pair stored both ways, and the triggers keep the
+        # newest message on both rows
+        if row.get("last_message_id") is not None:
+            last_message_ids[partner] = max(row["last_message_id"], last_message_ids.get(partner, 0))
+    partners = list(newest_match)
     if not partners:
         return None
 
-    usernames = {}
     # In batches, since the URL of one request cannot hold a long list of ids
     batch_size = min(IDS_PER_REQUEST, PAGE_SIZE)
+    usernames = {}
     for start in range(0, len(partners), batch_size):
         batch = partners[start:start + batch_size]
         rows = supabase.table("profiles").select("id,username").in_("id", batch).execute().data
         usernames.update((row["id"], row["username"]) for row in rows)
-    return {"usernames": [usernames[partner] for partner in partners if partner in usernames]}
+    partners = [partner for partner in partners if partner in usernames]
+
+    messages = {}
+    message_ids = sorted(set(last_message_ids.values()))
+    for start in range(0, len(message_ids), batch_size):
+        batch = message_ids[start:start + batch_size]
+        rows = (supabase.table("messages").select("id,sender_id,receiver_id,content,sent_at")
+                .in_("id", batch).execute().data)
+        messages.update((row["id"], row) for row in rows)
+
+    entries = []
+    for partner in partners:
+        entry = {"username": usernames[partner], "matched_at": newest_match[partner]["created_at"]}
+        if knows_last_messages:
+            entry["last_message"] = last_message(messages.get(last_message_ids.get(partner)), user_id, partner)
+        entries.append(entry)
+    # The sort keeps the newest match first among equal times
+    entries.sort(key=last_activity, reverse=True)
+    return {"usernames": [usernames[partner] for partner in partners], "matches": entries}
 
 
 def sent_order(message: dict) -> tuple:

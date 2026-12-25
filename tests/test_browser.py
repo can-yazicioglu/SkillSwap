@@ -4,6 +4,7 @@ The app runs in a background thread. The browser loads supabase_stub.js in
 place of supabase-js from the CDN and may not reach any other outside address.
 Install the browser once with: python -m playwright install chromium
 """
+import dataclasses
 import os
 import re
 import time
@@ -15,6 +16,7 @@ import pytest
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect, sync_playwright
 
+import fake_supabase
 import main
 from backend.database import get_profile, save_profile
 from test_messages import MESSAGE_TIMES, SENT_ORDER
@@ -53,14 +55,15 @@ def browser():
 def open_page(browser, server):
     """Returns a function that opens a page, signed in as the given user or signed out.
 
-    before_load, if given, gets the page before it loads, to add routes. Any
-    uncaught error in a page fails the test.
+    before_load, if given, gets the page before it loads, to add routes. Other
+    keyword arguments go to the browser context, such as its locale and time
+    zone. Any uncaught error in a page fails the test.
     """
     contexts = []
     page_errors = []
 
-    def open_as(user, path, before_load=None):
-        context = browser.new_context(base_url=server)
+    def open_as(user, path, before_load=None, **context_options):
+        context = browser.new_context(base_url=server, **context_options)
         contexts.append(context)
         context.route(re.compile(r"^https?://(?!127\.0\.0\.1[:/])"), lambda route: route.abort())
         context.route(SUPABASE_JS, lambda route: route.fulfill(content_type="text/javascript", body=STUB))
@@ -320,6 +323,7 @@ def test_user_content_is_shown_as_text_and_never_run(fake, open_page, alice, car
         (swipe_page, "#profile-fit", f"Can teach you skill {payload}"),
         (swipe_page, "#profile-bio", f"bio {payload}"),
         (open_page(alice, "/matches"), ".match-username", name),
+        (open_page(alice, "/matches"), ".match-last-message", f"hello {payload}"),
         (open_page(alice, f"/chat?username={quote(name)}"), "#message-list .message-received div", f"hello {payload}"),
         (open_page(alice, f"/chat?username={quote(name)}"), "#chat-username", name),
         (open_page(mallory, "/profile"), "#bio", f"bio {payload}"),
@@ -1544,6 +1548,209 @@ def test_a_long_name_leaves_room_for_the_buttons_on_a_phone(fake, open_page, ali
         assert page.locator("#chat-username").bounding_box()["width"] == pytest.approx(width, abs=0.5)
 
 
+# The matches page shows the last message of each conversation. The times it
+# shows depend on the day, the language and the time zone, so the tests set them.
+NOW = datetime(2026, 12, 24, 20, 0, tzinfo=timezone.utc)
+LONDON = {"locale": "en-GB", "timezone_id": "Europe/London"}
+LAST_MESSAGES = ".match-last-message"
+LAST_TIMES = ".match-last-time"
+
+
+def open_matches(open_page, user, **context_options):
+    return open_page(user, "/matches", before_load=lambda page: page.clock.install(time=NOW),
+                     **{**LONDON, **context_options})
+
+
+def add_match(fake, user, other, matched_at):
+    fake.insert("matches", {"user1_id": min(user.id, other.id), "user2_id": max(user.id, other.id),
+                            "created_at": matched_at})
+
+
+def without_last_messages(monkeypatch):
+    """Makes the database one set up with an older schema.sql, whose matches keep no last message"""
+    old = fake_supabase.SCHEMA["matches"]
+    columns = {name: kind for name, kind in old.columns.items() if name != "last_message_id"}
+    monkeypatch.setitem(fake_supabase.SCHEMA, "matches", dataclasses.replace(old, columns=columns))
+
+
+def test_the_matches_page_shows_the_last_message_of_each_conversation(fake, open_page, alice, bob, carol):
+    dan = fake.add_user("dan@example.com", "dan")
+    eve = fake.add_user("eve@example.com", "eve")
+    add_match(fake, alice, bob, "2026-12-01T10:00:00+00:00")
+    add_match(fake, alice, carol, "2026-12-23T18:00:00+00:00")
+    add_match(fake, alice, dan, "2026-11-15T10:00:00+00:00")
+    add_match(fake, alice, eve, "2025-10-01T10:00:00+00:00")
+    message(fake, alice, bob, "Thanks for the Python tips!", "2026-12-20T18:00:00+00:00")
+    message(fake, dan, alice, "See you at the library at 6", "2026-12-24T09:30:00.123456+00:00")
+    message(fake, eve, alice, "Good luck with the exam", "2025-11-03T10:00:00+00:00")
+
+    page = open_matches(open_page, alice)
+    # Most recent conversation first, and a new match without messages counts from when it was made
+    expect(page.locator(MATCH_NAMES)).to_have_text(["dan", "carol", "bob", "eve"])
+    expect(page.locator(LAST_MESSAGES)).to_have_text(["See you at the library at 6", "No messages yet",
+                                                      "You: Thanks for the Python tips!", "Good luck with the exam"])
+    # The time for a message from today, the date for older ones, with the year for another year
+    times = page.locator(LAST_TIMES)
+    expect(times).to_have_text(["09:30", "20 Dec", "3 Nov 2025"])
+    expect(times.first).to_have_attribute("datetime", "2026-12-24T09:30:00.123Z")
+    # Screen readers read the last message and its time with each name
+    for name, description in (("dan", "See you at the library at 6 , sent 09:30"), ("carol", "No messages yet"),
+                              ("bob", "You: Thanks for the Python tips! , sent 20 Dec"),
+                              ("eve", "Good luck with the exam , sent 3 Nov 2025")):
+        expect(page.get_by_role("link", name=name, exact=True)).to_have_accessible_description(description)
+
+    # A space shows between "You:" and the message, once the rows have grown into place
+    page.evaluate("() => Promise.all(document.getAnimations().map((animation) => animation.finished))")
+    assert page.locator(".match-last-sender").evaluate("""sender => {
+        const you = document.createRange();
+        you.setStart(sender.firstChild, 0);
+        you.setEnd(sender.firstChild, "You:".length);
+        return sender.nextElementSibling.getBoundingClientRect().left - you.getBoundingClientRect().right;
+    }""") > 2
+
+    # The small grey text is easy to read on the row, also while the pointer is on it
+    row = page.locator(".match-item").first
+    for locator in (row.locator(LAST_MESSAGES), row.locator(LAST_TIMES)):
+        assert contrast(locator) >= 4.5
+    row.hover()
+    expect(row).to_have_css("background-color", "rgb(245, 245, 245)")
+    hover = luminance("rgb(245, 245, 245)")
+    for locator in (row.locator(LAST_MESSAGES), row.locator(LAST_TIMES)):
+        text = luminance(locator.evaluate("el => getComputedStyle(el).color"))
+        assert (hover + 0.05) / (text + 0.05) >= 4.5
+
+    # The search still goes by name
+    page.fill("#search-matches", "e")
+    expect(page.locator(".match-item:visible .match-username")).to_have_text(["eve"])
+    expect(page.locator("#match-count")).to_have_text("(1)")
+
+
+def test_a_last_message_in_a_right_to_left_script_keeps_its_own_direction(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    hello = "\u0645\u0631\u062d\u0628\u0627!"
+    message(fake, alice, bob, hello)
+    page = open_page(alice, "/matches")
+    text = page.locator(f"{LAST_MESSAGES} [dir=auto]")
+    expect(text).to_have_text(hello)
+    assert text.evaluate("el => getComputedStyle(el).direction") == "rtl"
+    # "You:" still comes first, on the left, once the row has grown into place
+    page.evaluate("() => Promise.all(document.getAnimations().map((animation) => animation.finished))")
+    sender = page.locator(".match-last-sender")
+    assert sender.bounding_box()["x"] + sender.bounding_box()["width"] <= text.bounding_box()["x"] + 1
+
+
+def test_a_long_last_message_in_a_right_to_left_script_shows_its_start(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    hello, friend = "\u0645\u0631\u062d\u0628\u0627", "\u0635\u062f\u064a\u0642\u064a"
+    message(fake, bob, alice, f"{hello} {' '.join([friend] * 30)}")
+    page = open_page(alice, "/matches")
+    page.set_viewport_size({"width": 360, "height": 640})
+    line = page.locator(LAST_MESSAGES)
+    expect(line).to_contain_text(hello)
+    page.evaluate("() => Promise.all(document.getAnimations().map((animation) => animation.finished))")
+    # The text is too long for the row, and its first word, on the right, is not the part cut off
+    text = line.locator("[dir=auto]")
+    assert text.evaluate("el => el.scrollWidth > el.clientWidth")
+    assert line.evaluate("""(line, length) => {
+        const text = line.querySelector("[dir=auto]").firstChild;
+        const word = document.createRange();
+        word.setStart(text, 0);
+        word.setEnd(text, length);
+        const shown = word.getBoundingClientRect();
+        const box = line.getBoundingClientRect();
+        return shown.left >= box.left && shown.right <= box.right;
+    }""", len(hello))
+
+
+def test_a_last_message_without_a_time_the_page_can_read_shows_no_time(fake, open_page, alice, bob, carol):
+    dan = fake.add_user("dan@example.com", "dan")
+    for other in (bob, carol, dan):
+        matched(fake, alice, other)
+    message(fake, bob, alice, "From long ago", "-infinity")
+    message(fake, carol, alice, "From the far future", "infinity")
+    fake.update("messages", {"sent_at": None}, id=message(fake, dan, alice, "Without a time")["id"])
+    page = open_matches(open_page, alice)
+    expect(page.locator(LAST_MESSAGES)).to_have_text(["Without a time", "From the far future", "From long ago"])
+    expect(page.locator(LAST_TIMES)).to_have_count(0)
+    expect(page.get_by_role("link", name="bob")).to_have_accessible_description("From long ago")
+
+
+def test_a_last_message_without_text_from_an_older_version_says_so(fake, open_page, alice, bob, carol):
+    matched(fake, alice, bob)
+    matched(fake, alice, carol)
+    message(fake, alice, bob, "")
+    message(fake, carol, alice, "  ")
+    page = open_page(alice, "/matches")
+    expect(page.locator(LAST_MESSAGES)).to_have_text(["Empty message", "You: Empty message"])
+
+
+def test_the_times_of_last_messages_are_in_the_time_zone_of_the_device(fake, open_page, alice, bob, carol):
+    # At 20:00 UTC on 24 December it is 09:00 on 25 December in Auckland, where
+    # that day began at 11:00 UTC, and 2026 began at 11:00 UTC on 31 December 2025
+    dan = fake.add_user("dan@example.com", "dan")
+    for other in (bob, carol, dan):
+        add_match(fake, alice, other, "2025-06-01T10:00:00+00:00")
+    # 12:30, 10:30 and 11:30 UTC, as a database in another time zone writes them
+    message(fake, bob, alice, "Merry Christmas!", "2026-12-25T01:30:00+13:00")
+    message(fake, carol, alice, "Good night", "2026-12-24T05:30:00-05:00")
+    message(fake, dan, alice, "Happy new year!", "2025-12-31T11:30:15.25+00:00:15")
+    page = open_matches(open_page, alice, timezone_id="Pacific/Auckland")
+    expect(page.locator(LAST_MESSAGES)).to_have_text(["Merry Christmas!", "Good night", "Happy new year!"])
+    expect(page.locator(LAST_TIMES)).to_have_text(["01:30", "24 Dec", "1 Jan"])
+
+
+def test_the_date_of_a_last_message_takes_no_room_from_the_name_on_a_narrow_phone(fake, open_page, alice):
+    for name in ("christopher.robinson", "johnsmith1990", "alice_smith", "bo"):
+        other = fake.add_user(f"{name}@example.com", name)
+        add_match(fake, alice, other, "2025-06-01T10:00:00+00:00")
+        message(fake, other, alice, "Hi", "2025-11-03T10:00:00+00:00")
+    page = open_matches(open_page, alice)
+    page.set_viewport_size({"width": 320, "height": 640})
+    expect(page.locator(MATCH_NAMES)).to_have_text(["bo", "alice_smith", "johnsmith1990", "christopher.robinson"])
+    expect(page.locator(LAST_TIMES)).to_have_text(["3 Nov 2025"] * 4)
+    page.evaluate("() => Promise.all(document.getAnimations().map((animation) => animation.finished))")
+
+    def name_heights():
+        return page.locator(MATCH_NAMES).evaluate_all("names => names.map((name) => name.offsetHeight)")
+
+    boxes = [[row.locator(part).bounding_box() for part in (MATCH_NAMES, LAST_TIMES, ".unmatch-btn")]
+             for row in page.locator(".match-item").all()]
+    # Next to a short name, and under a longer one that has no room next to it
+    name, time, _ = boxes[0]
+    assert name["y"] < time["y"] + time["height"] / 2 < name["y"] + name["height"]
+    for name, time, _ in boxes[1:]:
+        assert time["y"] >= name["y"] + name["height"]
+    for _, time, button in boxes:
+        assert time["x"] >= 0 and time["x"] + time["width"] <= button["x"]
+    heights = name_heights()
+    page.evaluate("document.querySelectorAll('.match-last-time').forEach((time) => time.remove())")
+    assert heights == name_heights()
+
+
+def test_the_matches_page_works_without_last_messages(fake, open_page, alice, bob, carol, monkeypatch):
+    # A database set up with an older schema.sql gives no last messages until
+    # the upgrade, and the page shows the names as before
+    without_last_messages(monkeypatch)
+    matched(fake, alice, bob)
+    matched(fake, alice, carol)
+    message(fake, bob, alice, "Hi")
+    page = open_page(alice, "/matches")
+    expect(page.locator(MATCH_NAMES)).to_have_text(["carol", "bob"])
+    expect(page.locator(LAST_MESSAGES)).to_have_count(0)
+    expect(page.get_by_role("link", name="bob")).not_to_have_attribute("aria-describedby", re.compile(""))
+
+    # An older server sends only the usernames
+    def old_server(page):
+        page.route("**/api/matches", lambda route: route.fulfill(json={"usernames": ["bob", "carol"]}))
+
+    page = open_page(alice, "/matches", before_load=old_server)
+    expect(page.locator(MATCH_NAMES)).to_have_text(["bob", "carol"])
+    expect(page.locator(LAST_MESSAGES)).to_have_count(0)
+    unmatch_button(page, "carol").click()
+    confirm_unmatch(page, "carol")
+    expect(page.locator(MATCH_NAMES)).to_have_text(["bob"])
+
+
 # Reporting, from the swipe card and from the chat
 REASON_LABELS = {"spam": "Spam or scam", "harassment": "Harassment or hate", "inappropriate": "Inappropriate content",
                  "fake_profile": "Fake profile", "other": "Something else"}
@@ -2475,3 +2682,31 @@ def test_long_words_wrap_in_notices(fake, open_page, alice, size):
     page.click(SIGNUP_BUTTON)
     expect(page.locator("#signup-confirm")).to_contain_text(email)
     assert overflowing(page, ".form-notice") == []
+
+
+@pytest.mark.parametrize("size", PHONE_AND_DESKTOP)
+def test_a_long_last_message_stays_on_one_line(fake, open_page, alice, bob, size):
+    name = "x" * 80
+    other = fake.add_user("long@example.com", name)
+    matched(fake, alice, bob)
+    matched(fake, alice, other)
+    message(fake, bob, alice, "Hi")
+    message(fake, alice, other, f"Mine is {LONG_WORD}")
+    page = open_page(alice, "/matches")
+    page.set_viewport_size(size)
+    lines = page.locator(LAST_MESSAGES)
+    expect(lines).to_have_text([f"You: Mine is {LONG_WORD[:92]}\u2026", "Hi"])
+    page.evaluate("() => Promise.all(document.getAnimations().map((animation) => animation.finished))")
+    # The long one is cut off at the edge of its row, and is no taller than the short one
+    long_line, short_line = lines.first, lines.last
+    text = long_line.locator("[dir=auto]")
+    assert text.evaluate("el => el.scrollWidth > el.clientWidth")
+    assert text.evaluate("el => getComputedStyle(el).textOverflow") == "ellipsis"
+    assert text.bounding_box()["x"] + text.bounding_box()["width"] <= (
+        long_line.bounding_box()["x"] + long_line.bounding_box()["width"] + 0.5)
+    assert long_line.bounding_box()["height"] == short_line.bounding_box()["height"]
+    assert long_line.bounding_box()["x"] + long_line.bounding_box()["width"] <= (
+        unmatch_button(page, name).bounding_box()["x"])
+    assert page.evaluate("document.documentElement.scrollWidth") <= size["width"]
+    box = unmatch_button(page, name).bounding_box()
+    assert box["x"] >= 0 and box["x"] + box["width"] <= size["width"]

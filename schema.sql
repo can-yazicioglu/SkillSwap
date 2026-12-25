@@ -206,4 +206,134 @@ create trigger on_report_created
     after insert on public.reports
     for each row execute function public.handle_new_report();
 
+-- ------------------------------------------------------------
+-- The last message of each match
+-- The matches page shows the last message of every
+-- conversation. Each match keeps the id of the newest message
+-- between its two users, so the page does not have to read the
+-- conversations. Triggers keep it up to date when a match is
+-- made and when messages are saved or deleted. A project made
+-- with an older version of this file gets it, and the ids for
+-- the messages it already has, when the part from the "Create a
+-- match when a like is reciprocated" heading to the end of the
+-- file is run.
+-- ------------------------------------------------------------
+alter table matches add column if not exists last_message_id bigint;
+
+comment on column matches.last_message_id is 'The id of the newest message between the two users, '
+    'kept up to date by the on_match_created, on_message_created, on_message_deleted and '
+    'on_messages_truncated triggers. Null when they have none.';
+
+-- Finds the newest message from one user to another at once, however many
+-- messages others have saved since
+create index if not exists messages_sender_id_receiver_id_id_idx on messages (sender_id, receiver_id, id);
+
+-- The newest message is the one saved last, which has the greatest id. Of two
+-- messages saved at the same moment in the same conversation, the second waits
+-- until the first is committed, and then keeps the greater id of the two.
+create or replace function public.handle_new_message()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+begin
+    update public.matches
+    set last_message_id = new.id
+    where ((user1_id = new.sender_id and user2_id = new.receiver_id)
+        or (user1_id = new.receiver_id and user2_id = new.sender_id))
+      and (last_message_id is null or last_message_id < new.id);
+    return new;
+end;
+$$;
+
+drop trigger if exists on_message_created on public.messages;
+create trigger on_message_created
+    after insert on public.messages
+    for each row execute function public.handle_new_message();
+
+-- The app never deletes messages, but they can be deleted in the dashboard or
+-- with an account. When the newest message of a match goes, the one before it
+-- takes its place. The match is locked first, so that a message saved or
+-- deleted at the same moment in the same conversation is committed before this
+-- looks for the newest one left.
+create or replace function public.handle_deleted_message()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+begin
+    perform 1 from public.matches
+    where (user1_id = old.sender_id and user2_id = old.receiver_id)
+       or (user1_id = old.receiver_id and user2_id = old.sender_id)
+    for update;
+    update public.matches
+    set last_message_id = greatest(
+        (select max(id) from public.messages where sender_id = old.sender_id and receiver_id = old.receiver_id),
+        (select max(id) from public.messages where sender_id = old.receiver_id and receiver_id = old.sender_id))
+    where last_message_id = old.id
+      and ((user1_id = old.sender_id and user2_id = old.receiver_id)
+        or (user1_id = old.receiver_id and user2_id = old.sender_id));
+    return old;
+end;
+$$;
+
+drop trigger if exists on_message_deleted on public.messages;
+create trigger on_message_deleted
+    after delete on public.messages
+    for each row execute function public.handle_deleted_message();
+
+-- Emptying the whole messages table runs no trigger for each row, and can
+-- start the ids again from 1
+create or replace function public.handle_truncated_messages()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+begin
+    update public.matches set last_message_id = null where last_message_id is not null;
+    return null;
+end;
+$$;
+
+drop trigger if exists on_messages_truncated on public.messages;
+create trigger on_messages_truncated
+    after truncate on public.messages
+    for each statement execute function public.handle_truncated_messages();
+
+-- Two people can have messages from before their match, when it was ended and
+-- then made again in the dashboard, so a match starts with the newest of them
+create or replace function public.handle_new_match()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+begin
+    new.last_message_id = greatest(
+        (select max(id) from public.messages where sender_id = new.user1_id and receiver_id = new.user2_id),
+        (select max(id) from public.messages where sender_id = new.user2_id and receiver_id = new.user1_id));
+    return new;
+end;
+$$;
+
+drop trigger if exists on_match_created on public.matches;
+create trigger on_match_created
+    before insert on public.matches
+    for each row execute function public.handle_new_match();
+
+-- Gives matches the newest of the messages saved before the triggers existed.
+-- It only ever raises an id, so running it again changes nothing, also while
+-- new messages are being saved.
+update matches
+set last_message_id = newest.id
+from (
+    select least(sender_id, receiver_id) as first_id, greatest(sender_id, receiver_id) as second_id,
+           max(id) as id
+    from messages
+    where sender_id is not null and receiver_id is not null
+    group by 1, 2
+) as newest
+where ((matches.user1_id = newest.first_id and matches.user2_id = newest.second_id)
+    or (matches.user1_id = newest.second_id and matches.user2_id = newest.first_id))
+  and (matches.last_message_id is null or matches.last_message_id < newest.id);
+
 notify pgrst, 'reload schema';

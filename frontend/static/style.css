@@ -839,14 +839,49 @@ textarea.form-input {
   margin-top: 20px;
 }
 
+/* The name of a match, with the time of its last message on the right. On a
+   narrow phone a date goes under a name that has no room next to it. */
+.match-item-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+
+/* The last message of a match, on one line. The grey is darker than
+   --text-muted, so that the small text has a contrast of at least 4.5:1 on
+   the white row and on its hover background. */
 .match-last-message {
+  display: flex;
+  margin-top: 2px;
   font-size: 0.85rem;
-  color: var(--text-muted);
+  color: #5C5C70;
+  white-space: nowrap;
+}
+
+/* Keeps the space after "You:" */
+.match-last-sender {
+  font-weight: 600;
+  white-space: pre;
+}
+
+/* The text is cut off at its own end, on the left in a right-to-left script */
+.match-last-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.match-last-note {
+  font-style: italic;
 }
 
 .match-last-time {
+  flex-shrink: 0;
+  margin-left: auto;
   font-size: 0.75rem;
-  color: var(--text-muted);
+  color: #5C5C70;
+  white-space: nowrap;
 }
 
 .alert {

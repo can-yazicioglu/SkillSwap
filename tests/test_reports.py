@@ -5,7 +5,7 @@ from postgrest.exceptions import APIError
 import backend.database as database
 import main
 from fake_supabase import PostgrestError
-from test_matching import queue_order, swipe
+from test_matching import listed, queue_order, swipe
 from test_messages import match, read, send
 
 
@@ -42,8 +42,8 @@ def test_reporting_a_match_ends_it_for_both_and_they_cannot_match_again(api, fak
     assert send(api, bob, "alice", "Hi Alice").status_code == 200
 
     assert report(api, alice, "bob", "harassment").status_code == 200
-    assert api.get("/api/matches", headers=alice.headers).json() == {"usernames": ["carol"]}
-    assert api.get("/api/matches", headers=bob.headers).json() is None
+    assert listed(api, alice) == ["carol"]
+    assert listed(api, bob) is None
     # The conversation closes for both and its messages stay in the database
     for user, other in ((alice, "bob"), (bob, "alice")):
         assert read(api, user, other).status_code == 403

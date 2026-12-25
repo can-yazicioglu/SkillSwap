@@ -1,4 +1,4 @@
-import { api, requireLogin } from './app.js';
+import { api, readDatabaseTime, requireLogin } from './app.js';
 import { confirmUnmatch, endMatch, focusUnlessMoved } from './unmatch.js';
 
 await requireLogin();
@@ -14,8 +14,18 @@ matchStatus.className = 'visually-hidden';
 matchStatus.setAttribute('role', 'status');
 matchContainer.before(matchStatus);
 
-// The rows on the page, newest match first
+// The rows on the page, most recent conversation first
 const matchItems = [];
+// Numbers the elements that describe each row's link
+let rowCount = 0;
+
+// Read between a last message and its time in the description of a row's
+// link, so that screen readers do not run the two together
+const sentLabel = document.createElement('span');
+sentLabel.id = 'match-sent-label';
+sentLabel.hidden = true;
+sentLabel.textContent = ', sent';
+matchContainer.after(sentLabel);
 
 // Shows the rows whose username has the search text in it, and how many there are
 function showMatches() {
@@ -76,9 +86,60 @@ async function unmatch(item, button) {
     }
 }
 
+// When a message was sent: the time for a message from today, the day and
+// month for one from earlier this year, and the full date for older ones. It
+// returns null for a message without a time and a time the page cannot read.
+function createSentTime(sentAt) {
+    const moment = readDatabaseTime(sentAt);
+    if (!moment) return null;
+    const sent = new Date(moment.time);
+    const now = new Date();
+    const time = document.createElement('time');
+    time.className = 'match-last-time';
+    time.dateTime = sent.toISOString();
+    time.title = sent.toLocaleString();
+    if (sent.toDateString() === now.toDateString()) {
+        time.textContent = sent.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    } else if (sent.getFullYear() === now.getFullYear()) {
+        time.textContent = sent.toLocaleDateString([], { day: 'numeric', month: 'short' });
+    } else {
+        time.textContent = sent.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
+    }
+    return time;
+}
+
+// The line under the name with the last message of the conversation
+function createLastMessage(lastMessage) {
+    const line = document.createElement('p');
+    line.className = 'match-last-message';
+    if (lastMessage?.you) {
+        const sender = document.createElement('span');
+        sender.className = 'match-last-sender';
+        sender.textContent = 'You: ';
+        line.appendChild(sender);
+    }
+    const text = document.createElement('span');
+    text.className = 'match-last-text';
+    if (lastMessage?.preview) {
+        // The text sets its own direction, so a message in a right-to-left
+        // script cannot reorder the rest of the line, and is cut off at its end
+        text.dir = 'auto';
+        text.textContent = lastMessage.preview;
+    } else {
+        // Older versions of the app could save a message without text
+        text.classList.add('match-last-note');
+        text.textContent = lastMessage ? 'Empty message' : 'No messages yet';
+    }
+    line.appendChild(text);
+    return line;
+}
+
 // Each row is built with createElement and textContent so that a username
-// can never be interpreted as markup.
-function createMatchItem(username) {
+// or a message can never be interpreted as markup. A match comes from the
+// API with its username and, unless the database has not been upgraded yet,
+// its last message.
+function createMatchItem(match) {
+    const username = match.username;
     const item = document.createElement('div');
     item.className = 'match-item';
     item.dataset.name = username;
@@ -89,13 +150,35 @@ function createMatchItem(username) {
     avatar.textContent = username.slice(0, 2);
 
     const details = document.createElement('div');
-    details.style.flex = '1';
+    details.className = 'match-item-info';
+
+    const heading = document.createElement('div');
+    heading.className = 'match-item-heading';
 
     // The name is a link, so the chat can also be opened with the keyboard
     const name = document.createElement('a');
     name.className = 'match-username';
     name.href = `/chat?username=${encodeURIComponent(username)}`;
     name.textContent = username;
+    heading.appendChild(name);
+    details.appendChild(heading);
+
+    if (match.last_message !== undefined) {
+        // Screen readers read the last message and its time with the link
+        rowCount += 1;
+        const described = [];
+        const line = createLastMessage(match.last_message);
+        line.id = `match-last-message-${rowCount}`;
+        described.push(line.id);
+        details.appendChild(line);
+        const time = match.last_message && createSentTime(match.last_message.sent_at);
+        if (time) {
+            time.id = `match-last-time-${rowCount}`;
+            described.push(sentLabel.id, time.id);
+            heading.appendChild(time);
+        }
+        name.setAttribute('aria-describedby', described.join(' '));
+    }
 
     const unmatchButton = document.createElement('button');
     unmatchButton.type = 'button';
@@ -108,7 +191,6 @@ function createMatchItem(username) {
         if (event.detail < 2) unmatch(item, unmatchButton);
     });
 
-    details.appendChild(name);
     item.append(avatar, details, unmatchButton);
 
     // A click anywhere else on the row opens the chat too
@@ -126,8 +208,10 @@ const matches = await api('/matches');
 
 if (matches) {
     matchContainer.innerHTML = '';
-    for (const username of matches.usernames) {
-        const item = createMatchItem(username);
+    // An older server sends only the usernames, newest match first
+    const list = matches.matches ?? matches.usernames.map((username) => ({ username }));
+    for (const match of list) {
+        const item = createMatchItem(match);
         matchContainer.appendChild(item);
         matchItems.push(item);
     }

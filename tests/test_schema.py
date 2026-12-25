@@ -116,12 +116,13 @@ def test_the_readme_and_changelog_name_the_heading_where_the_upgrade_starts():
 def load_schema_with_alice_and_bob(database, setup="new"):
     """Loads schema.sql and adds two users, Alice and Bob.
 
-    With setup "upgraded" it loads the schema.sql from before reports, whose
-    match trigger takes no lock, adds the users and then runs the part of
-    schema.sql that such a project runs to get reports, in one piece like the
-    SQL editor does.
+    With setup "old" it loads the schema.sql from before reports, whose match
+    trigger takes no lock and whose matches keep no last message. With setup
+    "upgraded" it does the same, adds the users and then runs the part of
+    schema.sql that such a project runs to get reports and the last messages,
+    in one piece like the SQL editor does.
     """
-    schema = SQL / "old_schema.sql" if setup == "upgraded" else ROOT / "schema.sql"
+    schema = SQL / "old_schema.sql" if setup in ("old", "upgraded") else ROOT / "schema.sql"
     for script in (SQL / "supabase_stub.sql", schema):
         result = psql("-f", str(script), database=database)
         assert result.returncode == 0, f"{script.name} failed:\n{result.stdout}{result.stderr}"
@@ -221,3 +222,111 @@ def test_a_report_that_waits_for_the_lock_and_a_like_from_the_reporter_do_not_wa
     counts = psql("-tA", "-c", "select (select count(*) from matches), (select count(*) from reports)",
                   database=database)
     assert counts.stdout.split() == ["0|1"]
+
+
+def message(sender, receiver, content, message_id=None):
+    if message_id is None:
+        return (f"insert into messages (sender_id, receiver_id, content) "
+                f"values ('{sender}', '{receiver}', '{content}');\n")
+    return (f"insert into messages (id, sender_id, receiver_id, content) overriding system value "
+            f"values ({message_id}, '{sender}', '{receiver}', '{content}');\n")
+
+
+def last_message_ids(database):
+    result = psql("-tA", "-c", "select user1_id, user2_id, last_message_id from matches order by id",
+                  database=database)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.split()
+
+
+def message_id(database, content):
+    result = psql("-tA", "-c", f"select id from messages where content = '{content}'", database=database)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def test_the_upgrade_gives_matches_the_newest_of_their_messages(database):
+    # The older schema.sql has no last message column. Alice and Bob match and
+    # write to each other before the upgrade, and their pair is also stored
+    # the other way round, which the schema allows.
+    load_schema_with_alice_and_bob(database, "old")
+    before = psql("-c", like(ALICE, BOB) + like(BOB, ALICE)
+                  + f"insert into matches (user1_id, user2_id) values ('{BOB}', '{ALICE}');\n"
+                  + message(ALICE, BOB, "first") + message(BOB, ALICE, "second") + message(ALICE, BOB, "third")
+                  + f"insert into messages (sender_id, receiver_id, content) values ('{BOB}', null, 'lost');\n",
+                  database=database)
+    assert before.returncode == 0, before.stderr
+    upgraded = psql("-c", upgrade_part(), database=database)
+    assert upgraded.returncode == 0, upgraded.stderr
+    third = message_id(database, "third")
+    assert last_message_ids(database) == [f"{ALICE}|{BOB}|{third}", f"{BOB}|{ALICE}|{third}"]
+
+    # Messages after the upgrade move it on, and running the upgrade again
+    # changes nothing
+    added = psql("-c", message(BOB, ALICE, "fourth"), database=database)
+    assert added.returncode == 0, added.stderr
+    fourth = message_id(database, "fourth")
+    again = psql("-c", upgrade_part(), database=database)
+    assert again.returncode == 0, again.stderr
+    assert last_message_ids(database) == [f"{ALICE}|{BOB}|{fourth}", f"{BOB}|{ALICE}|{fourth}"]
+
+
+@pytest.mark.parametrize("first_id, second_id", [(1, 2), (2, 1)], ids=["newest last", "newest first"])
+def test_two_messages_saved_at_the_same_moment_leave_the_newest_on_the_match(database, session, first_id,
+                                                                            second_id):
+    # The second message's trigger waits for the match row that the first one
+    # changed, and then has to keep the greater id, whichever came first
+    load_schema_with_alice_and_bob(database)
+    liked = psql("-c", like(ALICE, BOB) + like(BOB, ALICE), database=database)
+    assert liked.returncode == 0, liked.stderr
+    save_at_the_same_moment(database, session, message(ALICE, BOB, "from Alice", first_id),
+                            message(BOB, ALICE, "from Bob", second_id))
+    assert last_message_ids(database) == [f"{ALICE}|{BOB}|2"]
+
+
+def delete_message(content):
+    return f"delete from messages where content = '{content}';\n"
+
+
+def alice_and_bob_talk(database, *contents):
+    """Loads schema.sql and lets Alice and Bob match and write the messages in turn, Alice first."""
+    load_schema_with_alice_and_bob(database)
+    messages = [message(*((ALICE, BOB) if number % 2 == 0 else (BOB, ALICE)), content)
+                for number, content in enumerate(contents)]
+    talked = psql("-c", like(ALICE, BOB) + like(BOB, ALICE) + "".join(messages), database=database)
+    assert talked.returncode == 0, talked.stderr
+
+
+@pytest.mark.parametrize("first, second", [("third", "second"), ("second", "third")],
+                         ids=["newest first", "newest last"])
+def test_two_messages_deleted_at_the_same_moment_leave_the_newest_one_left_on_the_match(database, session, first,
+                                                                                       second):
+    # The second delete has to wait for the first one. If it did not, one of
+    # them could give the match the message that the other one deletes.
+    alice_and_bob_talk(database, "first", "second", "third")
+    save_at_the_same_moment(database, session, delete_message(first), delete_message(second))
+    assert last_message_ids(database) == [f"{ALICE}|{BOB}|{message_id(database, 'first')}"]
+
+
+@pytest.mark.parametrize("saved_first", [True, False], ids=["saved first", "deleted first"])
+def test_a_message_saved_at_the_same_moment_as_the_newest_is_deleted_becomes_the_last(database, session,
+                                                                                      saved_first):
+    alice_and_bob_talk(database, "first", "second")
+    sql = [message(ALICE, BOB, "third"), delete_message("second")]
+    save_at_the_same_moment(database, session, *(sql if saved_first else reversed(sql)))
+    assert last_message_ids(database) == [f"{ALICE}|{BOB}|{message_id(database, 'third')}"]
+
+
+@pytest.mark.parametrize("setup", ["new", "upgraded"])
+def test_deleting_an_account_with_a_conversation_deletes_its_match_and_messages(database, setup):
+    # Deleting the account deletes its match and its messages in the same
+    # statement, while the message trigger looks for the match
+    load_schema_with_alice_and_bob(database, setup)
+    talked = psql("-c", like(ALICE, BOB) + like(BOB, ALICE) + message(ALICE, BOB, "Hi") + message(BOB, ALICE, "Hello"),
+                  database=database)
+    assert talked.returncode == 0, talked.stderr
+    deleted = psql("-c", f"delete from auth.users where id = '{BOB}'", database=database)
+    assert deleted.returncode == 0, deleted.stderr
+    counts = psql("-tA", "-c", "select (select count(*) from matches), (select count(*) from messages), "
+                  "(select count(*) from profiles)", database=database)
+    assert counts.stdout.split() == ["0|0|1"]

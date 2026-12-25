@@ -141,6 +141,46 @@ def test_a_report_makes_a_pass_and_ends_a_match_like_the_trigger(db, fake, alice
     assert len(fake.rows("swipes")) == 4
 
 
+def test_matches_keep_their_newest_message_like_the_triggers(db, fake, alice, bob, carol):
+    def last_ids():
+        return [(row["user1_id"], row["user2_id"], row["last_message_id"]) for row in fake.rows("matches")]
+
+    def save(sender, receiver):
+        row = {"sender_id": sender and sender.id, "receiver_id": receiver and receiver.id, "content": "Hi"}
+        return db.table("messages").insert(row).execute().data[0]["id"]
+
+    # The schema allows the same pair stored both ways round
+    fake.insert("matches", {"user1_id": alice.id, "user2_id": bob.id})
+    fake.insert("matches", {"user1_id": bob.id, "user2_id": alice.id})
+    fake.insert("matches", {"user1_id": alice.id, "user2_id": carol.id})
+    first, second = save(alice, bob), save(bob, alice)
+    save(None, alice)
+    save(carol, None)
+    assert last_ids() == [(alice.id, bob.id, second), (bob.id, alice.id, second), (alice.id, carol.id, None)]
+    # A match saved by hand with a newer id keeps it
+    fake.update("matches", {"last_message_id": 1000}, user1_id=alice.id, user2_id=carol.id)
+    save(carol, alice)
+    assert last_ids()[2] == (alice.id, carol.id, 1000)
+
+    # Deleting the newest message gives the match the one before it, and
+    # deleting an older one changes nothing
+    db.table("messages").delete().eq("id", second).execute()
+    assert last_ids()[:2] == [(alice.id, bob.id, first), (bob.id, alice.id, first)]
+    third = save(alice, bob)
+    db.table("messages").delete().eq("id", first).execute()
+    assert last_ids()[:2] == [(alice.id, bob.id, third), (bob.id, alice.id, third)]
+    db.table("messages").delete().eq("id", third).execute()
+    assert last_ids()[:2] == [(alice.id, bob.id, None), (bob.id, alice.id, None)]
+
+    # A match made again starts with the newest message the two have
+    fourth = save(alice, bob)
+    save(bob, None)
+    db.table("matches").delete().or_(f"user1_id.eq.{alice.id},user2_id.eq.{alice.id}").execute()
+    fake.insert("matches", {"user1_id": bob.id, "user2_id": alice.id, "last_message_id": 1})
+    fake.insert("matches", {"user1_id": None, "user2_id": bob.id})
+    assert last_ids() == [(bob.id, alice.id, fourth), (None, bob.id, None)]
+
+
 def test_a_delete_removes_and_returns_only_the_rows_it_selects(db, fake, alice, bob, carol):
     def pairs(rows):
         return sorted((row["user1_id"], row["user2_id"]) for row in rows)
