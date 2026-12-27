@@ -1,6 +1,6 @@
 /* =============================================
    SKILLSWAP - Loading what a page shows (load.js)
-   Used by the profile, matches, swipe and chat pages
+   Used by every page that needs a login
    ============================================= */
 
 import { api, requireLogin } from './app.js';

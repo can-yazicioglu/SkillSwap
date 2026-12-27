@@ -2562,6 +2562,7 @@ def test_profile_setup_keeps_to_the_limits(fake, open_page, alice):
     expect(page.locator(".alert-error")).to_have_text("You can list at most 50 skills to teach")
     expect(teach_tags).to_have_count(main.MAX_SKILLS)
     expect(page.locator("#teach-skill-input")).to_have_value("One more")
+    page.fill("#teach-skill-input", "")
 
     # The bio says how long it is, next to the field, and nothing is sent
     page.click("#save-btn")
@@ -2589,11 +2590,379 @@ def test_profile_setup_keeps_to_the_limits(fake, open_page, alice):
     assert (profile["bio"], profile["teach_skills"], profile["learn_skills"]) == (emoji, teach, learn[:-1])
 
 
+TEACH_INPUT, LEARN_INPUT = "#teach-skill-input", "#learn-skill-input"
+TEACH_TAGS, LEARN_TAGS = "#teach-skills-container .skill-tag", "#learn-skills-container .skill-tag"
+
+
+def open_profile_setup(open_page, user, before_load=None):
+    """Opens the profile setup page and waits until it has the user's profile.
+
+    The script turns the buttons off before it asks for the profile, and on
+    again once the profile is on the page.
+    """
+    asked = []
+
+    def prepare(page):
+        page.on("request", lambda request: asked.append(request)
+                if urlparse(request.url).path == "/api/profile" else None)
+        if before_load is not None:
+            before_load(page)
+
+    page = open_page(user, "/profile-setup", before_load=prepare)
+    wait_for(page, asked)
+    expect(page.locator("#save-btn")).to_be_enabled()
+    return page
+
+
+def record_saves(page):
+    """Returns a list that gets the body of every profile the page sends to be saved."""
+    saves = []
+    page.on("request", lambda request: saves.append(request.post_data_json)
+            if request.method == "POST" and urlparse(request.url).path == "/api/profile" else None)
+    return saves
+
+
+def saved_profile(user):
+    profile = get_profile(user.id)
+    return profile["bio"], profile["teach_skills"], profile["learn_skills"]
+
+
+def test_enter_adds_a_skill_and_stays_on_the_page(open_page, alice):
+    # Enter once saved the profile without the skill and went on to the swipe page
+    save_profile(alice.id, "Hi", teach_skills=["Python"], learn_skills=[])
+    page = open_profile_setup(open_page, alice)
+    saves = record_saves(page)
+    page.fill(TEACH_INPUT, " Chess ")
+    page.press(TEACH_INPUT, "Enter")
+    expect(page.locator(TEACH_TAGS)).to_have_text(["Python \u00d7", "Chess \u00d7"])
+    expect(page.locator(TEACH_INPUT)).to_have_value("")
+    expect(page.locator(TEACH_INPUT)).to_be_focused()
+    expect(page.locator("[role=status]")).to_have_text("Chess added")
+    page.press(TEACH_INPUT, "Enter")
+    page.fill(LEARN_INPUT, "Guitar")
+    page.press(LEARN_INPUT, "Enter")
+    page.fill(LEARN_INPUT, "Piano")
+    page.click("#add-learn-btn")
+    expect(page.locator(LEARN_TAGS)).to_have_text(["Guitar \u00d7", "Piano \u00d7"])
+    expect(page.locator(LEARN_INPUT)).to_be_focused()
+    expect(page.locator(TEACH_TAGS)).to_have_count(2)
+    assert saves == []
+    assert urlparse(page.url).path == "/profile-setup"
+
+    page.click("#save-btn")
+    expect(page).to_have_url(re.compile(r"/swipe$"))
+    assert saved_profile(alice) == ("Hi", ["Python", "Chess"], ["Guitar", "Piano"])
+
+
+def test_enter_that_ends_a_word_of_an_input_method_adds_nothing(open_page, alice):
+    page = open_profile_setup(open_page, alice)
+    page.fill(TEACH_INPUT, "\u5c06\u68cb")
+    # Chromium and Firefox say that a word is being written, and Safari sends
+    # the key code 229 once it has ended
+    for details in ({"key": "Enter", "isComposing": True}, {"key": "Enter", "keyCode": 229}):
+        page.dispatch_event(TEACH_INPUT, "keydown", details)
+    expect(page.locator(TEACH_TAGS)).to_have_count(0)
+    expect(page.locator(TEACH_INPUT)).to_have_value("\u5c06\u68cb")
+    page.press(TEACH_INPUT, "Enter")
+    expect(page.locator(TEACH_TAGS)).to_have_count(1)
+
+
+def test_a_skill_that_is_still_in_its_field_is_saved_too(open_page, alice):
+    names = [f"Skill {number}" for number in range(main.MAX_SKILLS)]
+    save_profile(alice.id, "", teach_skills=["Python"], learn_skills=names)
+    page = open_profile_setup(open_page, alice)
+    saves = record_saves(page)
+    page.fill(TEACH_INPUT, "Chess")
+    page.fill(LEARN_INPUT, "One more")
+    page.click("#save-btn")
+    # There is no room for the second one, so nothing is saved and it stays
+    expect(page.locator(".alert-error")).to_have_text("You can list at most 50 skills to learn")
+    expect(page.locator(LEARN_INPUT)).to_have_value("One more")
+    expect(page.locator(LEARN_INPUT)).to_be_focused()
+    assert saves == []
+
+    # A skill that is in the list already needs no room
+    page.fill(LEARN_INPUT, "Skill 3")
+    page.click("#save-btn")
+    expect(page).to_have_url(re.compile(r"/swipe$"))
+    assert saved_profile(alice) == ("", ["Python", "Chess"], names)
+    assert len(saves) == 1
+
+
+def test_a_skill_is_listed_once_and_can_be_removed_with_the_keyboard(open_page, alice):
+    save_profile(alice.id, "", teach_skills=["Python", "Go", "Chess"], learn_skills=[])
+    page = open_profile_setup(open_page, alice)
+    status = page.locator("[role=status]")
+    page.fill(TEACH_INPUT, "Go")
+    page.click("#add-teach-btn")
+    expect(page.locator(".alert-toast")).to_have_text("Go is already in this list")
+    expect(status).to_have_text("Go is already in this list")
+    expect(page.locator(TEACH_INPUT)).to_have_value("")
+    expect(page.locator(TEACH_TAGS)).to_have_count(3)
+
+    # The focus goes to the tag that takes the place of the removed one, then
+    # to the last one, then to the Add button
+    def remove(name):
+        return page.get_by_role("button", name=f"Remove {name}", exact=True)
+
+    remove("Go").focus()
+    page.keyboard.press("Enter")
+    expect(remove("Chess")).to_be_focused()
+    expect(status).to_have_text("Go removed")
+    page.keyboard.press("Enter")
+    expect(remove("Python")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(page.locator(TEACH_TAGS)).to_have_count(0)
+    expect(page.locator("#add-teach-btn")).to_be_focused()
+
+
+def test_the_fields_of_the_profile_have_names(open_page, alice):
+    page = open_profile_setup(open_page, alice)
+    for selector, name in {TEACH_INPUT: "Skills I Can Teach", LEARN_INPUT: "Skills I Want to Learn",
+                           "#add-teach-btn": "Add a skill I can teach", "#add-learn-btn": "Add a skill I want to learn",
+                           "#bio": "Bio"}.items():
+        expect(page.locator(selector)).to_have_accessible_name(name)
+
+
+def test_a_double_click_saves_the_profile_once(open_page, alice):
+    page = open_profile_setup(open_page, alice)
+    held = hold(page, "POST", "/api/profile")
+    page.fill("#bio", "Hello")
+    page.dblclick("#save-btn")
+    wait_for(page, held)
+    button = page.locator("#save-btn")
+    expect(button).to_be_disabled()
+    expect(button).to_have_text("Saving...")
+    # The page moves on when the answer comes, so nothing can be changed now
+    page.focus("#bio")
+    expect(page.locator("#bio")).not_to_be_focused()
+    page.wait_for_timeout(200)
+    assert len(held) == 1
+    held[0].fallback()
+    expect(page.locator(".alert-success")).to_have_text("Profile saved!")
+    expect(page).to_have_url(re.compile(r"/swipe$"))
+    assert saved_profile(alice) == ("Hello", [], [])
+
+
+@pytest.mark.parametrize("response, message", [
+    ({"status": 500, "content_type": "text/plain", "body": "Internal Server Error"},
+     "Something went wrong (error 500)"),
+    (None, "Your profile could not be saved. Check your connection and try again."),
+], ids=["server error", "no connection"])
+def test_a_profile_that_is_not_saved_can_be_saved_again(open_page, alice, response, message):
+    page = open_profile_setup(open_page, alice)
+    held = hold(page, "POST", "/api/profile")
+    page.fill("#bio", "Hello")
+    page.fill(TEACH_INPUT, "Chess")
+    page.focus("#save-btn")
+    page.keyboard.press("Enter")
+    wait_for(page, held)
+    # Long enough for the browser to take the focus off the disabled button
+    page.wait_for_timeout(100)
+    held[0].fulfill(**response) if response else held[0].abort()
+    expect(page.locator(".alert-error")).to_have_text(message)
+    button = page.locator("#save-btn")
+    expect(button).to_be_enabled()
+    expect(button).to_have_text("Save and Start Swiping")
+    expect(button).to_be_focused()
+    expect(page.locator("#bio")).to_have_value("Hello")
+    expect(page.locator(TEACH_TAGS)).to_have_text(["Chess \u00d7"])
+
+    page.keyboard.press("Enter")
+    wait_for(page, held, 2)
+    held[1].fallback()
+    expect(page).to_have_url(re.compile(r"/swipe$"))
+    assert saved_profile(alice) == ("Hello", ["Chess"], [])
+
+
+def test_a_save_that_gets_no_answer_in_time_can_be_sent_again(open_page, alice):
+    page = open_profile_setup(open_page, alice, before_load=stop_clock)
+    held = hold(page, "POST", "/api/profile")
+    page.fill("#bio", "Hello")
+    page.click("#save-btn")
+    wait_for(page, held)
+    page.clock.run_for(14999)
+    expect(page.locator("#save-btn")).to_have_text("Saving...")
+    with page.expect_console_message(lambda message: "API Error [POST /profile]" in message.text):
+        page.clock.run_for(1)
+    expect(page.locator(".alert-error")).to_have_text(
+        "There was no answer in time. Save again to make sure that your profile is saved.")
+    expect(page.locator("#bio")).to_have_value("Hello")
+    page.click("#save-btn")
+    wait_for(page, held, 2)
+    held[1].fallback()
+    expect(page.locator(".alert-success")).to_have_text("Profile saved!")
+    page.clock.run_for(1000)
+    expect(page).to_have_url(re.compile(r"/swipe$"))
+    assert saved_profile(alice) == ("Hello", [], [])
+
+
+def come_back(page):
+    """Sends the page the event it gets when Back shows it again as it was left.
+
+    Browsers can keep a page for that, which Playwright turns off.
+    """
+    page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))")
+
+
+def test_the_profile_can_be_changed_again_after_going_back_to_it(open_page, alice):
+    page = open_profile_setup(open_page, alice, before_load=stop_clock)
+    moves = []
+    # A 204 answer keeps the page in place when it moves on to the swipe page
+    page.route("**/swipe", lambda route: (moves.append(route), route.fulfill(status=204)))
+    button = page.locator("#save-btn")
+
+    # The user follows a link before the page moves on, and comes back to it
+    page.click("#save-btn")
+    expect(page.locator(".alert-success")).to_have_text("Profile saved!")
+    expect(button).to_be_disabled()
+    come_back(page)
+    expect(button).to_be_enabled()
+    expect(button).to_have_text("Save and Start Swiping")
+    page.fill("#bio", "Hello")
+    page.clock.run_for(5000)
+    page.wait_for_timeout(100)
+    assert moves == []
+
+    # The page moves on, and the user comes back
+    page.click("#save-btn")
+    expect(page.locator(".alert-success")).to_have_text("Profile saved!")
+    page.clock.run_for(1000)
+    wait_for(page, moves)
+    come_back(page)
+    expect(button).to_be_enabled()
+    page.click("#bio")
+    expect(page.locator("#bio")).to_be_focused()
+    assert saved_profile(alice) == ("Hello", [], [])
+
+
+def test_a_slow_picture_does_not_keep_the_page_after_a_save(open_page, alice):
+    # The event that Back sends also comes when a new page has loaded with all
+    # its pictures, which can be after a save
+    save_profile(alice.id, "Hi", teach_skills=["Python"], learn_skills=[])
+    page = open_profile_setup(open_page, alice, before_load=stop_clock)
+    pictures = hold(page, "GET", "/static/logo.png")
+    page.goto("/profile-setup", wait_until="commit")
+    expect(page.locator(TEACH_TAGS)).to_have_count(1)
+    page.click("#save-btn")
+    expect(page.locator(".alert-success")).to_have_text("Profile saved!")
+    wait_for(page, pictures)
+    pictures[0].fallback()
+    page.wait_for_load_state("load")
+    page.clock.run_for(1000)
+    expect(page).to_have_url(re.compile(r"/swipe$"))
+
+
+def test_a_save_on_its_way_goes_on_when_the_user_comes_back(open_page, alice):
+    page = open_profile_setup(open_page, alice, before_load=stop_clock)
+    held = hold(page, "POST", "/api/profile")
+    button = page.locator("#save-btn")
+    # The second time after a save that worked
+    for count, bio in enumerate(["Hello", "Hello again"], 1):
+        page.fill("#bio", bio)
+        page.click("#save-btn")
+        wait_for(page, held, count)
+        come_back(page)
+        # The page moves on when the answer comes, and would lose what is typed now
+        expect(button).to_be_disabled()
+        expect(button).to_have_text("Saving...")
+        held[count - 1].fallback()
+        expect(page.locator(".alert-success")).to_have_text("Profile saved!")
+        if count == 1:
+            come_back(page)
+            expect(button).to_be_enabled()
+            page.clock.run_for(5000)
+    page.clock.run_for(1000)
+    expect(page).to_have_url(re.compile(r"/swipe$"))
+    assert saved_profile(alice) == ("Hello again", [], [])
+
+
+def test_going_back_to_the_form_shows_the_saved_profile(open_page, alice):
+    # A browser that opens a page again on Back puts old text back into its
+    # fields. An old bio would look like one written before the page was ready.
+    save_profile(alice.id, "Hi", teach_skills=["Python"], learn_skills=[])
+    page = open_profile_setup(open_page, alice)
+    page.fill("#bio", "Hi there")
+    page.fill(TEACH_INPUT, "Che")
+    page.goto("/profile")
+    page.go_back()
+    expect(page.locator(TEACH_TAGS)).to_have_text(["Python \u00d7"])
+    expect(page.locator("#bio")).to_have_value("Hi")
+    expect(page.locator(TEACH_INPUT)).to_have_value("Che")
+
+
+@pytest.mark.parametrize("saved, shown", [
+    ("", "I teach chess"),
+    ("I am Alice", "I am Alice\nI teach chess"),
+    ("I teach chess", "I teach chess"),
+], ids=["no bio", "another bio", "the same bio"])
+def test_nothing_typed_before_the_profile_has_loaded_is_lost(open_page, alice, saved, shown):
+    save_profile(alice.id, saved, teach_skills=["Python"], learn_skills=[])
+    requests = []
+
+    def hold_the_start(page):
+        # supabase.js asks for /config before the scripts of the page run
+        requests.extend([hold(page, "GET", "/config"), hold(page, "GET", "/api/profile")])
+
+    page = open_page(alice, "/profile-setup", before_load=hold_the_start)
+    config, profile = requests
+    wait_for(page, config)
+    loads = []
+    page.on("framenavigated", lambda frame: loads.append(frame.url))
+    page.fill("#bio", "I teach chess")
+    page.click("#save-btn")
+    page.fill(TEACH_INPUT, "Chess")
+    page.press(TEACH_INPUT, "Enter")
+    config[0].fallback()
+    wait_for(page, profile)
+    # The scripts run now, and the page waits for the profile
+    for button in ("#save-btn", "#add-teach-btn", "#add-learn-btn"):
+        expect(page.locator(button)).to_be_disabled()
+    page.press(TEACH_INPUT, "Enter")
+    page.fill(LEARN_INPUT, "Piano")
+    profile[0].fallback()
+    expect(page.locator("#save-btn")).to_be_enabled()
+    expect(page.locator("#bio")).to_have_value(shown)
+    expect(page.locator(TEACH_INPUT)).to_have_value("Chess")
+    assert loads == []
+    page.click("#save-btn")
+    expect(page).to_have_url(re.compile(r"/swipe$"))
+    assert saved_profile(alice) == (shown, ["Python", "Chess"], ["Piano"])
+
+
+def test_profile_setup_works_with_an_older_copy_of_the_page(open_page, alice):
+    # A browser can keep profile-setup.html from before Save became a plain
+    # button and still load the new script
+    new_page = (main.TEMPLATES_DIR / "profile-setup.html").read_text()
+    old_page = new_page.replace('<button type="button" id="save-btn"', '<button type="submit" id="save-btn"')
+    assert old_page != new_page
+
+    def serve_old_page(page):
+        page.route(lambda url: urlparse(url).path == "/profile-setup",
+                   lambda route: route.fulfill(content_type="text/html", body=old_page))
+
+    page = open_profile_setup(open_page, alice, before_load=serve_old_page)
+    page.fill(TEACH_INPUT, "Chess")
+    page.press(TEACH_INPUT, "Enter")
+    expect(page.locator(TEACH_TAGS)).to_have_count(1)
+    # Neither Enter nor a save that is refused sends the form itself, which would reload the page
+    page.fill("#bio", "x" * (main.MAX_BIO_LENGTH + 1))
+    page.click("#save-btn")
+    expect(page.locator("#bio-error")).to_contain_text("Yours has 1,001.")
+    page.wait_for_timeout(100)
+    expect(page.locator(TEACH_TAGS)).to_have_count(1)
+    page.fill("#bio", "")
+    page.click("#save-btn")
+    expect(page).to_have_url(re.compile(r"/swipe$"))
+    assert saved_profile(alice) == ("", ["Chess"], [])
+
+
 LOAD_NOTICE = ".load-notice"
 # The pages that show the user's own data, with the request that gets it, what
 # they show once it is there, and the start of the message when it cannot be loaded
 OWN_PAGES = {
     "/profile": ("/api/profile", "#username", "Your profile could not be loaded."),
+    "/profile-setup": ("/api/profile", "#bio", "Your profile could not be loaded."),
     "/matches": ("/api/matches", ".match-item", "Your matches could not be loaded."),
 }
 # The swipe page too, which has its message on the card

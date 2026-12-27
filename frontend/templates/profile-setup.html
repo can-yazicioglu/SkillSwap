@@ -34,25 +34,27 @@
 
         <div class="form-group">
           <label for="bio">Bio</label>
-          <textarea id="bio" class="form-input" placeholder="Tell people a bit about yourself..." aria-describedby="bio-error"></textarea>
+          <!-- The page shows the saved bio here, so the browser must not put older text back on Back -->
+          <textarea id="bio" class="form-input" placeholder="Tell people a bit about yourself..." aria-describedby="bio-error" autocomplete="off"></textarea>
           <span class="form-error" id="bio-error"></span>
         </div>
 
         <div>
-          <label>Skills I Can Teach</label>
+          <label for="teach-skill-input">Skills I Can Teach</label>
           <input type="text" id="teach-skill-input" class="form-input" placeholder="e.g., Guitar" maxlength="100">
-          <button type="button" id="add-teach-btn" class="btn btn-secondary btn-sm">Add</button>
+          <button type="button" id="add-teach-btn" class="btn btn-secondary btn-sm" aria-label="Add a skill I can teach">Add</button>
           <div id="teach-skills-container" class="skill-tags-container"></div>
         </div>
 
         <div>
-          <label>Skills I Want to Learn</label>
+          <label for="learn-skill-input">Skills I Want to Learn</label>
           <input type="text" id="learn-skill-input" class="form-input" placeholder="e.g., Photography" maxlength="100">
-          <button type="button" id="add-learn-btn" class="btn btn-secondary btn-sm">Add</button>
+          <button type="button" id="add-learn-btn" class="btn btn-secondary btn-sm" aria-label="Add a skill I want to learn">Add</button>
           <div id="learn-skills-container" class="skill-tags-container"></div>
         </div>
 
-        <button type="submit" id="save-btn" class="btn btn-primary btn-full"> Save and Start Swiping </button>
+        <!-- Not a submit button, so that the browser never sends the form itself, which would reload the page -->
+        <button type="button" id="save-btn" class="btn btn-primary btn-full"> Save and Start Swiping </button>
 
       </form>
     </div>

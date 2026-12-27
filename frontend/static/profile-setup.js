@@ -1,89 +1,126 @@
-import { api, requireLogin } from './app.js';
-
-await requireLogin();
-
-const profile = await api('/profile');
-
-document.getElementById('bio').value = profile.bio ?? '';
-
-const teachContainer = document.getElementById('teach-skills-container');
-const learnContainer = document.getElementById('learn-skills-container');
-
-let teachSkills = profile.teach_skills ?? [];
-let learnSkills = profile.learn_skills ?? [];
+import { api } from './app.js';
+import { inTime, loadOrRetry } from './load.js';
 
 // The most characters a bio can have and the most skills a list can have.
 // The server refuses more too.
 const MAX_BIO_LENGTH = 1000;
 const MAX_SKILLS = 50;
 
-function createSkillTag(skill, type) {
-  const span = document.createElement('span');
-  span.className = `skill-tag skill-tag-${type}`;
-  span.textContent = `${skill} `;
+const card = document.querySelector('.page-container > .card');
+const bioInput = document.getElementById('bio');
+const saveButton = document.getElementById('save-btn');
+const saveLabel = saveButton.textContent;
 
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'tag-remove';
-  button.dataset.skill = skill;
-  button.dataset.type = type;
-  button.textContent = '×';
+// Tells screen readers which skill was added or removed. It is on the page
+// before it says anything, since screen readers can miss a status that appears
+// with its text.
+const skillStatus = document.createElement('p');
+skillStatus.className = 'visually-hidden';
+skillStatus.setAttribute('role', 'status');
+card.before(skillStatus);
 
-  span.appendChild(button);
-  return span;
+// One of the two skill lists: its skills, shown as tags, and the field and the
+// Add button for the next one. type is "teach" or "learn".
+function createSkillList(type) {
+  const input = document.getElementById(`${type}-skill-input`);
+  const addButton = document.getElementById(`add-${type}-btn`);
+  const container = document.getElementById(`${type}-skills-container`);
+  let skills = [];
+
+  function createTag(skill) {
+    const tag = document.createElement('span');
+    tag.className = `skill-tag skill-tag-${type}`;
+    tag.textContent = `${skill} `;
+
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'tag-remove';
+    button.dataset.skill = skill;
+    button.textContent = '×';
+    button.setAttribute('aria-label', `Remove ${skill}`);
+    button.addEventListener('click', () => remove(skill));
+
+    tag.append(button);
+    return tag;
+  }
+
+  function show(newSkills) {
+    skills = newSkills;
+    container.replaceChildren(...skills.map(createTag));
+  }
+
+  // The focus goes to the tag that takes the place of the removed one, or else
+  // to the last one, or to the Add button when there is none left
+  function remove(skill) {
+    const index = skills.indexOf(skill);
+    show(skills.filter((other) => other !== skill));
+    skillStatus.textContent = `${skill} removed`;
+    const buttons = container.querySelectorAll('button');
+    (buttons[index] ?? buttons[buttons.length - 1] ?? addButton).focus();
+  }
+
+  // Moves the skill in the field to the list. Returns false, and leaves the
+  // skill in the field, when the list has no room for it.
+  function addTyped() {
+    const skill = input.value.trim();
+    if (skill && !skills.includes(skill)) {
+      if (skills.length >= MAX_SKILLS) {
+        showAlert(`You can list at most ${MAX_SKILLS} skills to ${type}`, 'error');
+        input.focus();
+        return false;
+      }
+      show([...skills, skill]);
+      skillStatus.textContent = `${skill} added`;
+    }
+    input.value = '';
+    return true;
+  }
+
+  function handleAdd() {
+    const skill = input.value.trim();
+    if (skills.includes(skill)) {
+      skillStatus.textContent = `${skill} is already in this list`;
+      showAlert(skillStatus.textContent);
+    }
+    addTyped();
+    // Ready for the next skill
+    input.focus();
+  }
+
+  addButton.addEventListener('click', handleAdd);
+  input.addEventListener('keydown', (event) => {
+    // An input method, as for Japanese, uses Enter to end a word. Safari sends
+    // that Enter after the word has ended, with the key code 229.
+    if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    // Until the profile has loaded, the skill stays in the field
+    if (!addButton.disabled) handleAdd();
+  });
+
+  return { addButton, addTyped, show, get skills() { return skills; } };
 }
 
-function renderTags() {
-  teachContainer.replaceChildren(...teachSkills.map(s => createSkillTag(s, 'teach')));
-  learnContainer.replaceChildren(...learnSkills.map(s => createSkillTag(s, 'learn')));
+const teach = createSkillList('teach');
+const learn = createSkillList('learn');
+
+function setReady(ready) {
+  for (const button of [teach.addButton, learn.addButton, saveButton]) button.disabled = !ready;
 }
 
-renderTags();
+// The timer that moves on to the swipe page once the profile is saved
+let leaveTimer = null;
 
-document.addEventListener('click', (e) => {
-  if (!e.target.classList.contains('tag-remove')) return;
-  const skill = e.target.dataset.skill;
-  const type = e.target.dataset.type;
+// While the profile is on its way to the server, it cannot be changed, since
+// the page then moves on without the change, and Save takes no second click
+function setSaving(on) {
+  card.inert = on;
+  saveButton.disabled = on;
+  saveButton.textContent = on ? 'Saving...' : saveLabel;
+}
 
-  if (type === 'teach') teachSkills = teachSkills.filter(s => s !== skill);
-  if (type === 'learn') learnSkills = learnSkills.filter(s => s !== skill);
-
-  renderTags();
-})
-
-document.getElementById('add-teach-btn').addEventListener('click', () => {
-  const input = document.getElementById('teach-skill-input');
-  const value = input.value.trim();
-  if (!value) return;
-  if (teachSkills.includes(value)) return;
-  if (teachSkills.length >= MAX_SKILLS) {
-    showAlert(`You can list at most ${MAX_SKILLS} skills to teach`, 'error');
-    return;
-  }
-  teachSkills.push(value);
-  renderTags();
-  input.value = '';
-})
-
-document.getElementById('add-learn-btn').addEventListener('click', () => {
-  const input = document.getElementById('learn-skill-input');
-  const value = input.value.trim();
-  if (!value) return;
-  if (learnSkills.includes(value)) return;
-  if (learnSkills.length >= MAX_SKILLS) {
-    showAlert(`You can list at most ${MAX_SKILLS} skills to learn`, 'error');
-    return;
-  }
-  learnSkills.push(value);
-  renderTags();
-  input.value = '';
-})
-
-document.getElementById('save-btn').addEventListener('click', async (e) => {
-  e.preventDefault();
+async function save() {
   clearError('bio');
 
-  const bioInput = document.getElementById('bio');
   const bio = bioInput.value.trim();
   // A string's length counts an emoji as two, the server counts it as one
   const bioLength = Array.from(bio).length;
@@ -93,17 +130,56 @@ document.getElementById('save-btn').addEventListener('click', async (e) => {
     bioInput.focus();
     return;
   }
+  // A skill that is still in its field is saved too
+  if (!teach.addTyped() || !learn.addTyped()) return;
 
+  setSaving(true);
   try {
-    await api('/profile', 'POST', {
+    await inTime((signal) => api('/profile', 'POST', {
       bio,
-      teach_skills: teachSkills,
-      learn_skills: learnSkills
-    });
-
-    showAlert('Profile saved!', 'success');
-    setTimeout(() => window.location.href = '/swipe', 1000);
-  } catch (err) {
-    showAlert(err.message, 'error');
+      teach_skills: teach.skills,
+      learn_skills: learn.skills
+    }, { signal }));
+  } catch (error) {
+    setSaving(false);
+    // The focus was on the button, which lost it
+    if (document.activeElement === document.body) saveButton.focus();
+    // An answer from the server has a status. An error without one says
+    // nothing that the user could act on.
+    showAlert(error.status ? error.message
+      : error.name === 'AbortError' ? 'There was no answer in time. Save again to make sure that your profile is saved.'
+        : 'Your profile could not be saved. Check your connection and try again.', 'error');
+    return;
   }
-})
+  showAlert('Profile saved!', 'success');
+  leaveTimer = setTimeout(() => window.location.href = '/swipe', 1000);
+}
+
+setReady(false);
+const profile = await loadOrRetry('/profile', 'Your profile could not be loaded.', card);
+
+// Someone may have started to write before the page was ready. That text stays,
+// after the bio that was saved before.
+const typedBio = bioInput.value;
+if (profile.bio && typedBio.trim() !== profile.bio) {
+  bioInput.value = typedBio.trim() ? `${profile.bio}\n${typedBio}` : profile.bio;
+}
+teach.show(profile.teach_skills ?? []);
+learn.show(profile.learn_skills ?? []);
+
+saveButton.addEventListener('click', (event) => {
+  // In an older copy of the page the button would send the form itself
+  event.preventDefault();
+  save();
+});
+// When the user comes back, the browser can show the page as it was left. After
+// a save it can then be changed again and does not move on. While a save is
+// still on its way, it goes on waiting for the answer. The event also comes
+// when a new page has loaded with all its pictures, which can be after a save.
+window.addEventListener('pageshow', (event) => {
+  if (!event.persisted || leaveTimer === null) return;
+  clearTimeout(leaveTimer);
+  leaveTimer = null;
+  setSaving(false);
+});
+setReady(true);
