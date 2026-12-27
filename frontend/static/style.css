@@ -219,6 +219,15 @@ p {
   box-shadow: var(--shadow-md);
 }
 
+/* Takes the place of what a page could not load, with a button to try again */
+.load-notice {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  text-align: center;
+}
+
 /* --- Form Components --- */
 .form-group {
   display: flex;

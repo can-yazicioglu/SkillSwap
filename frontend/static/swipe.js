@@ -1,8 +1,7 @@
-import { api, requireLogin } from './app.js';
+import { api } from './app.js';
+import { load } from './load.js';
 import { ignoreNextSecondClick, reportUser } from './report.js';
 import { focusUnlessMoved } from './unmatch.js';
-
-await requireLogin();
 
 let currentId, currentUsername, matchRequest;
 // True until a profile is shown and while a swipe is being saved, so a click
@@ -34,6 +33,12 @@ reportBtn.className = "report-btn";
 reportBtn.textContent = "Report";
 reportBtn.disabled = true;
 card.append(reportBtn);
+
+// Goes on the card when a profile could not be loaded
+const retryBtn = document.createElement("button");
+retryBtn.type = "button";
+retryBtn.className = "btn btn-secondary";
+retryBtn.textContent = "Try again";
 
 const swipeStatus = document.createElement("p");
 swipeStatus.className = "visually-hidden";
@@ -82,7 +87,7 @@ async function loadProfile() {
   teachSkillsContainer.innerHTML = "";
   learnSkillsContainer.innerHTML = "";
 
-  const profile = await api('/swipe');
+  const profile = await load('/swipe');
 
   if (!profile) {
     showNoMoreProfiles();
@@ -110,6 +115,9 @@ async function loadProfile() {
 
   reportBtn.setAttribute("aria-label", `Report ${profile.username}`);
   reportBtn.disabled = false;
+  // A failure to load the profile before turned these off
+  passBtn.disabled = false;
+  likeBtn.disabled = false;
 }
 
 function showNoMoreProfiles() {
@@ -124,8 +132,10 @@ function showNoMoreProfiles() {
 }
 
 // Loads the next profile, after which clicks count again. If loading fails, the
-// buttons are turned off, since there is no profile on the card to swipe on.
+// buttons are turned off, since there is no profile on the card to swipe on,
+// and the card gets a button that tries again.
 async function showNextProfile() {
+  retryBtn.remove();
   try {
     await loadProfile();
     swiping = false;
@@ -133,8 +143,20 @@ async function showNextProfile() {
     nameEl.textContent = "Could not load a profile";
     passBtn.disabled = true;
     likeBtn.disabled = true;
-    showAlert(err.message, 'error');
+    nameEl.after(retryBtn);
+    // The focus can be on a button that is turned off now. The match popup
+    // covers the card, so it must not go there while that is open.
+    if (!matchOverlay.classList.contains("show")) focusUnlessMoved(retryBtn);
+    // An error without a status is no answer from the server
+    showAlert(err.status ? err.message : 'Check your connection and try again.', 'error');
   }
+}
+
+async function handleRetry() {
+  await showNextProfile();
+  // The focus was on the button. Unless it is there again, it goes to the card.
+  card.tabIndex = -1;
+  focusUnlessMoved(card);
 }
 
 // Saves the swipe and shows the next profile. matchedUsername is set when this
@@ -214,5 +236,6 @@ passBtn.addEventListener("click", handlePass);
 likeBtn.addEventListener("click", handleLike);
 keepSwipingBtn.addEventListener("click", closeMatchPopup);
 reportBtn.addEventListener("click", handleReport);
+retryBtn.addEventListener("click", handleRetry);
 
 await showNextProfile();

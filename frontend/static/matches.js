@@ -1,7 +1,6 @@
-import { api, readDatabaseTime, requireLogin } from './app.js';
+import { readDatabaseTime } from './app.js';
+import { loadOrRetry } from './load.js';
 import { confirmUnmatch, endMatch, focusUnlessMoved } from './unmatch.js';
-
-await requireLogin();
 
 const matchContainer = document.getElementById('match-container');
 const matchCount = document.getElementById('match-count');
@@ -204,7 +203,8 @@ function createMatchItem(match) {
     return item;
 }
 
-const matches = await api('/matches');
+const matches = await loadOrRetry('/matches', 'Your matches could not be loaded.',
+    matchContainer, [matchContainer, matchCount, searchInput]);
 
 if (matches) {
     matchContainer.innerHTML = '';

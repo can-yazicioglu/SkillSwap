@@ -18,9 +18,15 @@ function logout() {
   setTimeout(() => window.location.href = '/', 1000);
 }
 
-async function requireLogin() {
-  const { data: { session } } = await supabase.auth.getSession();
-  if (!session) window.location.href = '/login';
+// Resolves for a user who is logged in, and sends anyone else to the login
+// page. Fails like currentSession() when it cannot tell.
+async function requireLogin(signal) {
+  if (await currentSession(signal)) return;
+  // The login page takes the place of this one in the history, since Back would
+  // otherwise return here and lead to the login page again
+  window.location.replace('/login');
+  // The browser is leaving the page, so its script goes no further
+  await new Promise(() => {});
 }
 
 async function redirectIfLoggedIn() {
@@ -45,18 +51,24 @@ function unlessAborted(promise, signal) {
   });
 }
 
-// signal, if given, can cancel the request, as with fetch.
-async function api(endpoint, method = "GET", body = null, { signal } = {}) {
+// Resolves to the session, or to null when nobody is logged in
+async function currentSession(signal) {
   // Renewing an expired session can take a while without a connection, so the
-  // signal ends that wait too
-  const { data: { session }, error: sessionError } = await unlessAborted(supabase.auth.getSession(), signal);
+  // signal, if given, can end the wait
+  const { data: { session }, error } = await unlessAborted(supabase.auth.getSession(), signal);
 
   // supabase-js could not renew the session because Supabase Auth was out of
   // reach, for example while offline. It keeps the session for a later try, so
   // this is no reason to log in again. Like a network error, this has no status.
-  if (!session && sessionError?.name === "AuthRetryableFetchError") {
+  if (!session && error?.name === "AuthRetryableFetchError") {
     throw new Error("Your session could not be renewed. Check your connection and try again.");
   }
+  return session;
+}
+
+// signal, if given, can cancel the request, as with fetch.
+async function api(endpoint, method = "GET", body = null, { signal } = {}) {
+  const session = await currentSession(signal);
 
   // Throw instead of returning nothing, so a caller cannot mistake this for a success.
   // The status is the one the server gives a request without a session.

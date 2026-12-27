@@ -2589,6 +2589,301 @@ def test_profile_setup_keeps_to_the_limits(fake, open_page, alice):
     assert (profile["bio"], profile["teach_skills"], profile["learn_skills"]) == (emoji, teach, learn[:-1])
 
 
+LOAD_NOTICE = ".load-notice"
+# The pages that show the user's own data, with the request that gets it, what
+# they show once it is there, and the start of the message when it cannot be loaded
+OWN_PAGES = {
+    "/profile": ("/api/profile", "#username", "Your profile could not be loaded."),
+    "/matches": ("/api/matches", ".match-item", "Your matches could not be loaded."),
+}
+# The swipe page too, which has its message on the card
+LOADING_PAGES = {**OWN_PAGES, "/swipe": ("/api/swipe", "#btn-like:enabled", "Could not load a profile")}
+
+
+def expect_not_loaded(page, path, reason):
+    """Expects the page to say that it could not load what it shows, and why."""
+    problem = LOADING_PAGES[path][2]
+    if path == "/swipe":
+        expect(page.locator("#profile-name")).to_have_text(problem)
+        expect(page.locator(".alert-error")).to_have_text(reason)
+    else:
+        expect(page.locator(f"{LOAD_NOTICE} [role=alert]")).to_have_text(f"{problem} {reason}")
+
+
+@pytest.mark.parametrize("path", OWN_PAGES)
+def test_a_page_that_cannot_load_says_why_and_tries_again(fake, open_page, alice, bob, path):
+    # These pages once stayed on "Loading..." for good
+    endpoint, content, problem = OWN_PAGES[path]
+    save_profile(alice.id, "Hi", teach_skills=["Python"], learn_skills=[])
+    matched(fake, alice, bob)
+    requests = []
+    page = open_page(alice, path, before_load=lambda page: requests.append(hold(page, "GET", endpoint)))
+    held = requests[0]
+    wait_for(page, held)
+    held[0].fulfill(status=500, content_type="text/plain", body="Internal Server Error")
+    alert = page.locator(f"{LOAD_NOTICE} [role=alert]")
+    expect(alert).to_have_text(f"{problem} Something went wrong (error 500)")
+    expect(page.locator(content)).to_be_hidden()
+    expect(page.get_by_text("Loading...")).to_be_hidden()
+    if path == "/matches":
+        expect(page.locator("#search-matches")).to_be_hidden()
+
+    # A second click while it tries again does nothing
+    retry = page.locator(f"{LOAD_NOTICE} button")
+    expect(retry).to_have_text("Try again")
+    retry.dblclick()
+    wait_for(page, held, 2)
+    expect(retry).to_have_text("Loading...")
+    held[1].abort()
+    expect(alert).to_have_text(f"{problem} Check your connection and try again.")
+    expect(retry).to_have_text("Try again")
+    expect(retry).to_be_focused()
+    assert len(held) == 2
+
+    page.keyboard.press("Enter")
+    wait_for(page, held, 3)
+    held[2].fallback()
+    expect(page.locator(LOAD_NOTICE)).to_have_count(0)
+    expect(page.locator(content)).to_be_visible()
+    # The focus is on what the notice made room for, so Tab goes on from there
+    assert page.evaluate("document.activeElement !== document.body")
+    page.keyboard.press("Tab")
+    assert page.evaluate("document.activeElement.closest('.page-container') !== null")
+    if path == "/matches":
+        expect(page.locator("#match-count")).to_have_text("(1)")
+        expect(page.locator("#search-matches")).to_be_visible()
+
+
+@pytest.mark.parametrize("path", LOADING_PAGES)
+def test_a_page_that_gets_no_answer_in_time_can_try_again(fake, open_page, alice, bob, path):
+    endpoint, content, _ = LOADING_PAGES[path]
+    if path == "/matches":
+        matched(fake, alice, bob)
+    requests = []
+
+    def prepare(page):
+        stop_clock(page)
+        requests.append(hold(page, "GET", endpoint))
+
+    page = open_page(alice, path, before_load=prepare)
+    held = requests[0]
+    retry = page.get_by_role("button", name="Try again")
+    for count in (1, 2):
+        wait_for(page, held, count)
+        page.clock.run_for(14999)
+        expect(retry).to_have_count(0)
+        with page.expect_console_message(lambda message: "API Error [GET" in message.text):
+            page.clock.run_for(1)
+        expect_not_loaded(page, path, "Check your connection and try again.")
+        retry.click()
+    wait_for(page, held, 3)
+    held[2].fallback()
+    expect(page.locator(content)).to_be_visible()
+    expect(retry).to_have_count(0)
+
+
+def test_the_swipe_page_can_try_again_after_a_failure(fake, open_page, alice, bob, carol):
+    page = open_page(alice, "/swipe")
+    other = {bob.username: carol.username, carol.username: bob.username}
+    name = page.locator("#profile-name")
+    expect(name).to_have_text(re.compile("bob|carol"))
+    shown = name.inner_text()
+    fail_swipe_requests(page, "GET")
+    page.focus("#btn-pass")
+    page.keyboard.press("Enter")
+    expect(name).to_have_text("Could not load a profile")
+    # Pass and Like are turned off now, so the focus cannot stay there
+    retry = page.get_by_role("button", name="Try again")
+    expect(retry).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(page.locator(".alert-error")).to_have_text("Something went wrong (error 500)")
+    expect(retry).to_be_focused()
+    expect(page.locator("#btn-like")).to_be_disabled()
+
+    page.unroute("**/api/swipe")
+    page.keyboard.press("Enter")
+    expect(name).to_have_text(other[shown])
+    expect(retry).to_have_count(0)
+    expect(page.locator("#swipe-card")).to_be_focused()
+    page.click("#btn-like")
+    expect(page.locator("#swipe-card")).to_contain_text("No more profiles for now")
+
+
+def test_a_failure_behind_the_match_popup_does_not_take_the_focus(fake, open_page, alice, bob):
+    like(fake, bob, alice)
+    page = open_page(alice, "/swipe")
+    expect(page.locator("#profile-name")).to_have_text("bob")
+    fail_swipe_requests(page, "GET")
+    page.focus("#btn-like")
+    page.keyboard.press("Enter")
+    expect(page.locator("#match-overlay")).to_be_visible()
+    retry = page.get_by_role("button", name="Try again")
+    expect(retry).to_be_visible()
+    expect(retry).not_to_be_focused()
+
+    page.click("#btn-keep-swiping")
+    expect(page.locator("#match-overlay")).to_be_hidden()
+    page.unroute("**/api/swipe")
+    retry.click()
+    expect(page.locator("#swipe-card")).to_contain_text("No more profiles for now")
+
+
+@pytest.mark.parametrize("path", [*LOADING_PAGES, "/chat?username=bob"])
+def test_a_signed_out_visitor_goes_to_the_login_and_nothing_else_happens(open_page, bob, path):
+    requests, held = [], []
+
+    def stay(page):
+        # A 204 answer keeps the page in place when it sends the browser to the login page
+        page.route("**/login", lambda route: (requests.append("login"), route.fulfill(status=204)))
+        page.on("request", lambda request: requests.append(urlparse(request.url).path)
+                if "/api/" in request.url else None)
+        # Chromium does not finish loading a page that stays like this, so its
+        # scripts, which need /config, wait until it has loaded
+        held.append(hold(page, "GET", "/config"))
+
+    page = open_page(None, path, before_load=stay)
+    config = held[0]
+    wait_for(page, config)
+    config[0].fallback()
+    wait_for(page, requests)
+    page.wait_for_timeout(300)
+    assert requests == ["login"]
+    expect(page.locator(LOAD_NOTICE)).to_have_count(0)
+    assert page.evaluate("window.shownAlerts") == []
+
+
+def test_back_on_the_login_page_does_not_lead_to_it_again(open_page):
+    page = open_page(None, "/")
+    page.goto("/profile")
+    expect(page).to_have_url(re.compile(r"/login$"))
+    page.go_back()
+    # Long enough for a page that needs a login to send the browser there again
+    page.wait_for_timeout(500)
+    assert urlparse(page.url).path == "/"
+
+
+def stop_renewals(page, how):
+    """Makes supabase-js fail to renew an expired session until the page is opened again.
+
+    When Supabase Auth cannot be reached, supabase-js says so ("refused") and
+    keeps the session for a later try. When there is no answer, it waits. A
+    "late answer" renews the session after 10 seconds.
+    Returns a list that gets an entry each time the page waits.
+    """
+    waits = []
+    page.on("console", lambda message: waits.append(message) if message.text == "Waiting for the session" else None)
+    page.add_init_script("""if (!sessionStorage.getItem("opened")) {
+        sessionStorage.setItem("opened", "yes");
+        %s
+    }""" % {
+        "refused": """window.supabaseStubSessionError = {
+            name: "AuthRetryableFetchError", message: "Failed to fetch", status: 0 };""",
+        "no answer": """window.supabaseStubSessionWait = {
+            then() { console.log("Waiting for the session"); } };""",
+        "late answer": """window.supabaseStubSessionWait = {
+            then(resolve) {
+                console.log("Waiting for the session");
+                setTimeout(() => { window.supabaseStubSessionWait = null; resolve(); }, 10000);
+            } };""",
+    }[how])
+    return waits
+
+
+@pytest.mark.parametrize("how", ["refused", "no answer"])
+@pytest.mark.parametrize("path", LOADING_PAGES)
+def test_a_page_stays_when_the_session_cannot_be_renewed_for_now(fake, open_page, alice, bob, path, how):
+    _, content, _ = LOADING_PAGES[path]
+    if path == "/matches":
+        matched(fake, alice, bob)
+    renewals = []
+
+    def prepare(page):
+        stop_clock(page)
+        renewals.append(stop_renewals(page, how))
+
+    page = open_page(alice, path, before_load=prepare)
+    retry = page.get_by_role("button", name="Try again")
+    if how == "no answer":
+        wait_for(page, renewals[0])
+        page.clock.run_for(14999)
+        expect(retry).to_have_count(0)
+        page.clock.run_for(1)
+    expect_not_loaded(page, path, "Check your connection and try again.")
+    # supabase-js does not ask Supabase Auth again before a minute has passed,
+    # so the button opens the page again. A 204 answer keeps this one in place.
+    opened = []
+    page.route(lambda url: urlparse(url).path == path,
+               lambda route: (opened.append(route), route.fulfill(status=204)), times=1)
+    retry.click()
+    wait_for(page, opened)
+    page.wait_for_timeout(100)
+    expect(page.locator("#profile-name" if path == "/swipe" else f"{LOAD_NOTICE} button")).to_have_text("Loading...")
+    page.reload()
+    expect(page.locator(content)).to_be_visible()
+    expect(retry).to_have_count(0)
+    assert urlparse(page.url).path == path
+
+
+def test_the_login_check_and_the_request_share_the_time_limit(open_page, alice):
+    renewals, requests = [], []
+
+    def prepare(page):
+        stop_clock(page)
+        renewals.append(stop_renewals(page, "late answer"))
+        requests.append(hold(page, "GET", "/api/profile"))
+
+    page = open_page(alice, "/profile", before_load=prepare)
+    held = requests[0]
+    wait_for(page, renewals[0])
+    page.clock.run_for(10000)
+    wait_for(page, held)
+    page.clock.run_for(4999)
+    expect(page.locator(LOAD_NOTICE)).to_have_count(0)
+    with page.expect_console_message(lambda message: "API Error [GET /profile]" in message.text):
+        page.clock.run_for(1)
+    expect_not_loaded(page, "/profile", "Check your connection and try again.")
+
+
+def test_try_again_keeps_the_page_while_offline(open_page, alice):
+    # Without a connection, opening the page again would leave the browser's own error page
+    page = open_page(alice, "/profile", before_load=lambda page: stop_renewals(page, "refused"))
+    alert = page.locator(f"{LOAD_NOTICE} [role=alert]")
+    expect_not_loaded(page, "/profile", "Check your connection and try again.")
+    first = alert.element_handle()
+    page.context.set_offline(True)
+    page.get_by_role("button", name="Try again").click()
+    # The message comes again, for screen readers too
+    page.wait_for_function("(alert) => !alert.isConnected", arg=first)
+    expect_not_loaded(page, "/profile", "Check your connection and try again.")
+
+    page.context.set_offline(False)
+    page.get_by_role("button", name="Try again").click()
+    expect(page.locator("#username")).to_have_text("alice")
+
+
+@pytest.mark.parametrize("how", ["refused", "no answer"])
+def test_the_chat_opens_while_the_session_cannot_be_renewed(fake, open_page, alice, bob, how):
+    matched(fake, alice, bob)
+    message(fake, bob, alice, "Hello?")
+    renewals = []
+    page = open_chat(open_page, alice, "bob", before_load=lambda page: renewals.append(stop_renewals(page, how)))
+    if how == "no answer":
+        wait_for(page, renewals[0])
+        page.clock.run_for(14999)
+        expect(page.locator(STATUS)).to_have_count(0)
+        page.clock.run_for(1)
+    expect(page.locator(STATUS)).to_have_text("Messages could not be loaded. Trying again in 6 seconds.")
+    if how == "refused":
+        # supabase-js renews the session at a later try
+        page.evaluate("window.supabaseStubSessionError = null")
+        page.clock.run_for(6000)
+    else:
+        # supabase-js never stops waiting, so only a new page helps
+        page.reload()
+    expect(page.locator(MESSAGE_TEXTS)).to_have_text(["Hello?"])
+    expect(page.locator(STATUS)).to_have_text("")
+
+
 # Long words, such as links, break inside their boxes rather than widening the page
 LONG_WORD = "https://example.com/" + "a" * 280
 PHONE_AND_DESKTOP = [{"width": 390, "height": 844}, {"width": 1280, "height": 800}]

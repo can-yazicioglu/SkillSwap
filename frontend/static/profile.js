@@ -1,8 +1,7 @@
-import { api, requireLogin } from './app.js';
+import { loadOrRetry } from './load.js';
 
-await requireLogin();
-
-const profile = await api('/profile');
+const cards = document.querySelectorAll('.page-container > .card');
+const profile = await loadOrRetry('/profile', 'Your profile could not be loaded.', cards[0], cards);
 
 document.getElementById('avatar').textContent = profile.username.slice(0, 2);
 document.getElementById('username').textContent = profile.username;

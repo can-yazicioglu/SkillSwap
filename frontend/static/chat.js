@@ -1,8 +1,11 @@
 import { api, readDatabaseTime, requireLogin } from './app.js';
+import { inTime } from './load.js';
 import { reportUser } from './report.js';
 import { confirmUnmatch, endMatch, focusUnlessMoved } from './unmatch.js';
 
-await requireLogin();
+// When this fails or takes too long, the chat still opens and tries again. That
+// can take a minute to work, or a new page, see load.js.
+const loginChecked = await inTime(requireLogin).then(() => true, () => false);
 
 const params = new URLSearchParams(window.location.search);
 const otherUsername = params.get('username');
@@ -201,6 +204,15 @@ function checkNow() {
     check();
 }
 
+// Says that the messages could not be loaded, and waits before the next check
+function retryLater() {
+    failures += 1;
+    const delay = Math.min(POLL_INTERVAL_MS * 2 ** failures, MAX_RETRY_DELAY_MS);
+    const problem = loaded ? 'New messages could not be loaded.' : 'Messages could not be loaded.';
+    setStatus(`${problem} Trying again in ${delay / 1000} seconds.`);
+    schedule(delay);
+}
+
 // Loads the conversation the first time, and after that the messages that are new
 async function check() {
     timer = null;
@@ -239,11 +251,7 @@ async function check() {
             stop(error.message, { canReport: error.status === 403 });
             return;
         }
-        failures += 1;
-        const delay = Math.min(POLL_INTERVAL_MS * 2 ** failures, MAX_RETRY_DELAY_MS);
-        const problem = loaded ? 'New messages could not be loaded.' : 'Messages could not be loaded.';
-        setStatus(`${problem} Trying again in ${delay / 1000} seconds.`);
-        schedule(delay);
+        retryLater();
     } finally {
         clearTimeout(timeout);
         checking = false;
@@ -392,5 +400,7 @@ if (!otherUsername) {
     });
     window.addEventListener('online', checkNow);
 
-    check();
+    // A check that cannot tell who is logged in fails too
+    if (loginChecked) check();
+    else retryLater();
 }
