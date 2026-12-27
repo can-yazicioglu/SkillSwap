@@ -4,14 +4,38 @@ import json
 import re
 import threading
 
+import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 import main
-from backend.database import save_profile
+from backend.database import get_profile, save_profile
 
 
 def save(api, user, **body):
     return api.post("/api/profile", headers=user.headers, json=body)
+
+
+def skill_lists(api, user):
+    profile = api.get("/api/profile", headers=user.headers).json()
+    return profile["teach_skills"], profile["learn_skills"]
+
+
+def database_request(request):
+    """What a request to the database does, such as "POST skills"."""
+    return f"{request.method} {request.url.path.removeprefix('/rest/v1/')}"
+
+
+def record_requests(fake):
+    """Returns a list that gets each request to the database from now on."""
+    requests = []
+
+    def record(request):
+        if request.url.path.startswith("/rest/v1/"):
+            requests.append(database_request(request))
+
+    fake.before_answer = record
+    return requests
 
 
 def save_raw(api, user, body):
@@ -96,6 +120,165 @@ def test_two_saves_of_one_profile_run_one_after_the_other(api, fake, run_async, 
     profile = api.get("/api/profile", headers=alice.headers).json()
     assert (profile["bio"], profile["teach_skills"]) == ("second", ["Rust"])
     assert len(fake.rows("user_skills", user_id=alice.id)) == 1
+
+
+@pytest.mark.parametrize("lost", ["the request", "the answer"])
+@pytest.mark.parametrize("step", ["GET user_skills", "GET skills", "POST skills", "POST user_skills",
+                                  "DELETE user_skills"])
+def test_a_save_that_fails_part_way_takes_no_skill_away(fake, monkeypatch, alice, step, lost):
+    # Supabase can time out or the server can stop at any step of a save
+    api = TestClient(main.app, raise_server_exceptions=False)
+    save(api, alice, bio="Hi", teach_skills=["Python", "SQL"], learn_skills=["Guitar"])
+    answer = fake._answer
+    failing = True
+
+    def time_out(request):
+        if not failing or database_request(request) != step:
+            return answer(request)
+        if lost == "the answer":
+            answer(request)
+        raise httpx.ReadTimeout("The read operation timed out", request=request)
+
+    monkeypatch.setattr(fake, "_answer", time_out)
+    change = {"teach_skills": ["SQL", "Go"], "learn_skills": ["Piano"]}
+    assert save(api, alice, bio="Hello", **change).status_code == 500
+    failing = False
+    teach, learn = skill_lists(api, alice)
+    if (step, lost) == ("DELETE user_skills", "the answer"):
+        assert (teach, learn) == (["SQL", "Go"], ["Piano"])
+    elif step == "DELETE user_skills" or (step, lost) == ("POST user_skills", "the answer"):
+        # The new links are there and the old ones are too, with each name once
+        assert (teach, learn) == (["Python", "SQL", "Go"], ["Guitar", "Piano"])
+    else:
+        assert (teach, learn) == (["Python", "SQL"], ["Guitar"])
+
+    # Saving again leaves nothing of the failed save behind
+    assert save(api, alice, bio="Hello", **change).status_code == 200
+    assert skill_lists(api, alice) == (["SQL", "Go"], ["Piano"])
+    assert len(fake.rows("user_skills", user_id=alice.id)) == 3
+
+
+def test_nobody_sees_a_list_with_skills_missing_during_a_save(api, fake, alice):
+    old = {"Python", "SQL", "Guitar"}
+    new = {"SQL", "Go", "Piano"}
+    save(api, alice, teach_skills=["Python", "SQL"], learn_skills=["Guitar"])
+    seen = []
+
+    def look(request):
+        # Someone else reads the profile before each step of the save
+        fake.before_answer = None
+        profile = get_profile(alice.id)
+        seen.append({*profile["teach_skills"], *profile["learn_skills"]})
+        fake.before_answer = look
+
+    fake.before_answer = look
+    assert save(api, alice, teach_skills=["SQL", "Go"], learn_skills=["Piano"]).status_code == 200
+    fake.before_answer = None
+    assert seen[0] == old
+    assert all(old <= skills or new <= skills for skills in seen), seen
+    assert skill_lists(api, alice) == (["SQL", "Go"], ["Piano"])
+
+
+def test_skills_that_another_server_process_saves_later_stay(api, fake, alice):
+    # Two server processes save the same profile at once. The other one adds
+    # its links after this one did, and then deletes the ones before its own.
+    save(api, alice, teach_skills=["Python"])
+
+    def add_rust(request):
+        if database_request(request) == "DELETE user_skills" and not fake.rows("skills", name="Rust"):
+            rust = fake.insert("skills", {"name": "Rust"})
+            fake.insert("user_skills", {"user_id": alice.id, "skill_id": rust["id"], "type": "teach"})
+
+    fake.before_answer = add_rust
+    assert save(api, alice, teach_skills=["Go"]).status_code == 200
+    assert skill_lists(api, alice)[0] == ["Go", "Rust"]
+
+
+def test_a_save_takes_a_few_requests_for_any_number_of_skills(api, fake, alice, bob):
+    teach, learn = [f"Teach {number}" for number in range(5)], [f"Learn {number}" for number in range(5)]
+    requests = record_requests(fake)
+    save(api, alice, teach_skills=teach, learn_skills=learn)
+    assert requests == ["PATCH profiles", "GET user_skills", "GET skills", "POST skills", "POST user_skills",
+                        "DELETE user_skills"]
+    # Bob names skills that are there already
+    requests.clear()
+    save(api, bob, teach_skills=learn, learn_skills=teach)
+    assert requests == ["PATCH profiles", "GET user_skills", "GET skills", "POST user_skills", "DELETE user_skills"]
+    # The skills he keeps are not looked up again
+    requests.clear()
+    save(api, bob, teach_skills=learn[1:], learn_skills=[])
+    assert requests == ["PATCH profiles", "GET user_skills", "POST user_skills", "DELETE user_skills"]
+    assert skill_lists(api, bob) == (learn[1:], [])
+    # The largest profile, with names that take the most room in a URL
+    names = [chr(0x1F600 + number) * main.MAX_SKILL_LENGTH for number in range(2 * main.MAX_SKILLS)]
+    requests.clear()
+    save(api, bob, teach_skills=names[:main.MAX_SKILLS], learn_skills=names[main.MAX_SKILLS:])
+    assert requests.count("GET skills") == 10
+    assert len(requests) == 15
+
+
+def test_saving_the_same_skills_again_leaves_their_links_alone(api, fake, alice):
+    save(api, alice, bio="Hi", teach_skills=["Python", "SQL"], learn_skills=["Python"])
+    links = fake.rows("user_skills")
+    requests = record_requests(fake)
+    assert save(api, alice, bio="Hello", teach_skills=["Python", "SQL"], learn_skills=["Python"]).status_code == 200
+    assert requests == ["PATCH profiles", "GET user_skills"]
+    assert fake.rows("user_skills") == links
+    assert api.get("/api/profile", headers=alice.headers).json()["bio"] == "Hello"
+    # Another order is a change, and so is a move to the other list
+    save(api, alice, teach_skills=["SQL", "Python"], learn_skills=["Python"])
+    assert skill_lists(api, alice) == (["SQL", "Python"], ["Python"])
+    save(api, alice, teach_skills=["SQL"], learn_skills=["Python"])
+    save(api, alice, teach_skills=[], learn_skills=["SQL", "Python"])
+    assert skill_lists(api, alice) == ([], ["SQL", "Python"])
+
+
+def test_new_skills_are_added_in_the_same_order_by_every_save(api, fake, alice):
+    # PostgreSQL ends one of two saves that add the same skills at the same
+    # moment in another order, since each could wait for the other
+    added = []
+
+    def record(request):
+        if database_request(request) == "POST skills":
+            added.append([skill["name"] for skill in json.loads(request.content)])
+
+    fake.before_answer = record
+    save(api, alice, teach_skills=["Zumba", "Chess", "Art"], learn_skills=["Dance", "Chess"])
+    assert added == [["Art", "Chess", "Dance", "Zumba"]]
+    assert skill_lists(api, alice) == (["Zumba", "Chess", "Art"], ["Dance", "Chess"])
+
+
+def test_skills_come_in_the_order_they_were_saved_in(api, fake, alice, bob):
+    # PostgreSQL gives rows in any order unless a query asks for one, and it
+    # puts new rows where deleted ones were
+    save(api, alice, teach_skills=["Python", "Art", "SQL"], learn_skills=["Yoga", "Chess"])
+    fake.tables["user_skills"].reverse()
+    assert skill_lists(api, alice) == (["Python", "Art", "SQL"], ["Yoga", "Chess"])
+    card = api.get("/api/swipe", headers=bob.headers).json()
+    assert (card["teach_skills"], card["learn_skills"]) == (["Python", "Art", "SQL"], ["Yoga", "Chess"])
+
+
+def test_a_skill_that_is_linked_twice_is_shown_once(api, fake, alice, bob):
+    # Older versions of the API could save such links
+    save(api, alice, teach_skills=["Python", "SQL"], learn_skills=["Python"])
+    python = fake.rows("skills", name="Python")[0]["id"]
+    fake.insert("user_skills", {"user_id": alice.id, "skill_id": python, "type": "teach"})
+    assert skill_lists(api, alice) == (["Python", "SQL"], ["Python"])
+    assert api.get("/api/swipe", headers=bob.headers).json()["teach_skills"] == ["Python", "SQL"]
+    # The next save tidies up
+    save(api, alice, teach_skills=["Python", "SQL"], learn_skills=["Python"])
+    assert len(fake.rows("user_skills", user_id=alice.id)) == 3
+
+
+def test_skill_names_can_have_any_characters(api, fake, alice, bob):
+    # These mean something in a URL or in a list of values in a filter
+    names = ['say "hi"', '"Go"', "a,b", "C:\\new", "(1+1)", "R&B", "50% off?", "C#", "null", "{x}", "two\nlines", "日本"]
+    assert save(api, alice, teach_skills=names, learn_skills=names[::-1]).status_code == 200
+    # They are all found again for Bob
+    assert save(api, bob, teach_skills=names[::-1], learn_skills=names).status_code == 200
+    assert skill_lists(api, alice) == (names, names[::-1])
+    assert skill_lists(api, bob) == (names[::-1], names)
+    assert len(fake.rows("skills")) == len(names)
 
 
 def test_a_link_without_a_skill_is_left_out(api, fake, alice):

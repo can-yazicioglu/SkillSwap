@@ -7,8 +7,9 @@ response parsing as in production. Only the server side is replaced.
 It answers the auth "get user" request and the PostgREST requests that
 backend/database.py makes: filters (eq, neq, comparisons, in, is.null, not
 and the or/and logic trees), select lists with many-to-one embedding,
-order, limit, offset, the max rows setting, single-row responses, inserts,
-updates and deletes.
+order, limit, offset, the max rows setting, single-row responses, inserts of
+one or many rows, which can skip rows that are there already, updates and
+deletes.
 The tables, defaults, constraints and the triggers on swipes, reports and
 messages mirror schema.sql, and the errors use the codes and HTTP statuses
 that PostgREST returns.
@@ -36,10 +37,12 @@ from urllib.parse import parse_qsl
 import httpx
 
 OBJECT_MEDIA_TYPE = "application/vnd.pgrst.object+json"
-RESERVED_PARAMETERS = {"select", "order", "limit", "offset"}
-# PostgREST options for upserts and bulk inserts, which the fake does not implement
-UNSUPPORTED_PARAMETERS = {"on_conflict", "columns"}
-SUPPORTED_PREFERENCES = {"return=representation", "return=minimal"}
+# The columns of a bulk insert, and the unique key by which it skips rows that
+# are there already
+INSERT_PARAMETERS = {"columns", "on_conflict"}
+RESERVED_PARAMETERS = {"select", "order", "limit", "offset", *INSERT_PARAMETERS}
+SKIP_DUPLICATES = "resolution=ignore-duplicates"
+SUPPORTED_PREFERENCES = {"return=representation", "return=minimal", SKIP_DUPLICATES}
 # Aliases and casts, JSON paths, join hints and spreads in a select list
 UNSUPPORTED_SELECT_MARKERS = (":", "->", "!", "...")
 COMPARISONS = {
@@ -278,7 +281,7 @@ class FakeSupabase(httpx.BaseTransport):
         for name, _ in parameters:
             # A dotted name is a negated logic tree (not.and, not.or), which would
             # need three-valued logic, or an option for an embedded table
-            if name in UNSUPPORTED_PARAMETERS or "." in name:
+            if "." in name or (name in INSERT_PARAMETERS and request.method != "POST"):
                 raise UnsupportedRequest(f"query parameter {name}")
         options = {name: value for name, value in parameters if name in RESERVED_PARAMETERS}
         predicates = [self._parse_filter(table_name, name, value)
@@ -302,8 +305,19 @@ class FakeSupabase(httpx.BaseTransport):
         if request.method == "POST":
             if predicates:
                 raise UnsupportedRequest("only plain inserts are supported")
+            if (SKIP_DUPLICATES in preferences) != ("on_conflict" in options):
+                raise UnsupportedRequest("on_conflict and skipping duplicates are only supported together")
             body = json.loads(request.content)
+            if isinstance(body, list) and "columns" not in options:
+                raise UnsupportedRequest("a bulk insert without its columns")
             new_rows = body if isinstance(body, list) else [body]
+            if "columns" in options:
+                # Only these columns are read from the rows. One that a row does
+                # not have is null there, even if the column has a default.
+                columns = [_unquote(name) for name in _split_top_level(options["columns"])]
+                new_rows = [{column: row.get(column) for column in columns} for row in new_rows]
+            if "on_conflict" in options:
+                new_rows = self._without_taken(table_name, new_rows, tuple(options["on_conflict"].split(",")))
             inserted = self._insert_all(table_name, new_rows)
             return self._respond(request, 201, self._project(table_name, inserted, options.get("select", "*")))
 
@@ -448,6 +462,30 @@ class FakeSupabase(httpx.BaseTransport):
 
     # ----- writing ------------------------------------------------------
 
+    def _without_taken(self, table_name: str, new_rows: list[dict], key: tuple[str, ...]) -> list[dict]:
+        """The new rows without those whose values in the unique key a row before them has already."""
+        table = SCHEMA[table_name]
+        for column in key:
+            self._require_column(table_name, column)
+        # The key can name its columns in any order
+        if set(key) not in [set(unique) for unique in table.unique]:
+            raise PostgrestError(400, "42P10", "there is no unique or exclusion constraint matching the "
+                                 "ON CONFLICT specification")
+        taken = {tuple(row[column] for column in key) for row in self.tables[table_name]}
+        kept = []
+        for new_row in new_rows:
+            row = {**dict.fromkeys(table.columns), **table.defaults,
+                   **self._coerce(table_name, new_row, inserting=True)}
+            # PostgreSQL checks the values of a row before it looks for the key,
+            # so a row that would be skipped can fail the insert too
+            self._check_values(table_name, row)
+            values = tuple(row[column] for column in key)
+            # A null is equal to nothing, not even to another null
+            if None in values or values not in taken:
+                taken.add(values)
+                kept.append(new_row)
+        return kept
+
     def _insert_all(self, table_name: str, new_rows: list[dict]) -> list[dict]:
         # Check every row before storing any, so a failed insert changes nothing.
         prepared = []
@@ -507,8 +545,8 @@ class FakeSupabase(httpx.BaseTransport):
                 complete[column] = table.defaults.get(column)
         return complete
 
-    def _check_row(self, table_name: str, row: dict, ignore: dict | None = None,
-                   pending: list[dict] | None = None) -> None:
+    def _check_values(self, table_name: str, row: dict) -> None:
+        """The constraints that need only the row itself"""
         table = SCHEMA[table_name]
         for column in table.not_null:
             if row[column] is None:
@@ -523,6 +561,11 @@ class FakeSupabase(httpx.BaseTransport):
             if row[first] is not None and row[first] == row[second]:
                 raise PostgrestError(400, "23514", f'new row for relation "{table_name}" violates check '
                                      f'constraint "{table_name}_check"')
+
+    def _check_row(self, table_name: str, row: dict, ignore: dict | None = None,
+                   pending: list[dict] | None = None) -> None:
+        self._check_values(table_name, row)
+        table = SCHEMA[table_name]
         for column, target in table.references.items():
             if row[column] is not None and not any(other["id"] == row[column] for other in self.tables[target]):
                 raise PostgrestError(409, "23503", f'insert or update on table "{table_name}" violates foreign key '

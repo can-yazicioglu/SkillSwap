@@ -29,10 +29,10 @@ FOREIGN_KEY_VIOLATION = "23503"
 UNDEFINED_COLUMN = "42703"
 
 # Saving a profile takes several requests, and the API routes run in a thread
-# pool. Two saves of one profile at once, as after a double click on Save, could
-# mix up their skill lists, so a save waits for an earlier save of the same
-# profile in this process. Profiles share these locks by the hash of their id,
-# which at most makes a save wait for another profile's save.
+# pool. Two saves of one profile at once could leave the bio of one with the
+# skills of the other, so a save waits for an earlier save of the same profile
+# in this process. Profiles share these locks by the hash of their id, which at
+# most makes a save wait for another profile's save.
 PROFILE_SAVE_LOCKS = [threading.Lock() for _ in range(64)]
 
 
@@ -64,24 +64,44 @@ def find_profile(column: str, value: str):
     return result.data
 
 
+def skill_links(user_id: str) -> list:
+    """Returns the rows that link the user to skills, each with its skill's name, in the order of their lists.
+
+    save_profile saves the links in that order, so their ids give it. A link
+    without a skill, which the schema allows, is left out.
+    """
+    links = supabase.table("user_skills").select("skill_id,type,skills(name)").eq("user_id", user_id)\
+        .order("id").execute().data
+    return [link for link in links if link["skills"] is not None]
+
+
 def get_profile(user_id: str):
     profile = find_profile("id", user_id)
-    skills = supabase.table("user_skills").select("*, skills(name)").eq("user_id", user_id).execute()
-    # A link without a skill, which the schema allows, has no name to show
-    linked = [s for s in skills.data if s["skills"] is not None]
+    links = skill_links(user_id)
 
-    teach_skills = [s["skills"]["name"] for s in linked if s["type"] == "teach"]
-    learn_skills = [s["skills"]["name"] for s in linked if s["type"] == "learn"]
+    def skill_names(skill_type: str) -> list:
+        # Each name once. Older versions of the API could link a skill to a user
+        # twice, and a save that failed at its last step leaves the old links
+        # next to the new ones.
+        return list(dict.fromkeys(link["skills"]["name"] for link in links if link["type"] == skill_type))
 
     return {
         "username": profile["username"],
         "bio": profile["bio"],
-        "teach_skills": teach_skills,
-        "learn_skills": learn_skills
+        "teach_skills": skill_names("teach"),
+        "learn_skills": skill_names("learn")
     }
 
 
 def save_profile(user_id: str, bio: str, teach_skills: list, learn_skills: list):
+    """Saves the bio and both skill lists, or raises NoProfileError if the user has no profile.
+
+    The new links to skills are saved in one request before the old ones are
+    deleted in another, so a save that fails or is cut off never takes a skill
+    away, and nobody sees a list with some of its skills missing. When neither
+    list changed, both are left alone.
+    """
+    lists = [("teach", name) for name in teach_skills] + [("learn", name) for name in learn_skills]
     with PROFILE_SAVE_LOCKS[hash(user_id) % len(PROFILE_SAVE_LOCKS)]:
         updated = supabase.table("profiles").update({
             "bio": bio
@@ -90,29 +110,55 @@ def save_profile(user_id: str, bio: str, teach_skills: list, learn_skills: list)
         if not updated.data:
             raise NoProfileError(user_id)
 
-        supabase.table("user_skills").delete().eq("user_id", user_id).execute()
+        links = skill_links(user_id)
+        if [(link["type"], link["skills"]["name"]) for link in links] == lists:
+            return
 
-        for skill_type, skill_names in (("teach", teach_skills), ("learn", learn_skills)):
-            for skill_name in skill_names:
-                supabase.table("user_skills").insert({
-                    "user_id": user_id,
-                    "skill_id": find_or_add_skill(skill_name),
-                    "type": skill_type
-                }).execute()
+        old_links = supabase.table("user_skills").delete().eq("user_id", user_id)
+        if lists:
+            ids = {link["skills"]["name"]: link["skill_id"] for link in links}
+            ids.update(find_or_add_skills({name for _, name in lists} - ids.keys()))
+            new_links = supabase.table("user_skills").insert([
+                {"user_id": user_id, "skill_id": ids[name], "type": skill_type} for skill_type, name in lists
+            ]).execute().data
+            # Ids only grow, so the old links are the ones with a smaller id.
+            # Another server process can save the same profile at this moment,
+            # and its links, if they are newer, must stay.
+            old_links = old_links.lt("id", min(link["id"] for link in new_links))
+        old_links.execute()
 
 
-def find_or_add_skill(name: str) -> int:
-    """Returns the id of the skill with this name, and adds the skill if nobody has it yet."""
-    found = supabase.table("skills").select("id").eq("name", name).execute()
-    if found.data:
-        return found.data[0]["id"]
-    try:
-        return supabase.table("skills").insert({"name": name}).execute().data[0]["id"]
-    except APIError as error:
-        if error.code != UNIQUE_VIOLATION:
-            raise
-    # Someone else added it after the lookup
-    return supabase.table("skills").select("id").eq("name", name).execute().data[0]["id"]
+# A name goes into the URL of a lookup, where a character takes up to 12 bytes.
+# So 10 names of 100 characters stay under the 16 KB that Supabase allows for a
+# request's URL and headers.
+SKILL_NAMES_PER_REQUEST = 10
+
+
+def find_skills(names: set) -> dict:
+    """Maps the names among these that a skill has to the id of that skill."""
+    names = sorted(names)
+    ids = {}
+    for start in range(0, len(names), SKILL_NAMES_PER_REQUEST):
+        batch = names[start:start + SKILL_NAMES_PER_REQUEST]
+        skills = supabase.table("skills").select("id,name").in_("name", batch).execute().data
+        ids.update((skill["name"], skill["id"]) for skill in skills)
+    return ids
+
+
+def find_or_add_skills(names: set) -> dict:
+    """Maps each of these names to the id of the skill that has it, and adds the skills that nobody has yet."""
+    ids = find_skills(names)
+    missing = names - ids.keys()
+    if missing:
+        # In the same order in every save. Two saves that add the same skills
+        # in another order could each wait for the other, which PostgreSQL ends
+        # with an error. A skill that someone else added after the lookup is
+        # not added again and is not in the answer, so it is looked up.
+        added = supabase.table("skills").upsert([{"name": name} for name in sorted(missing)],
+                                                on_conflict="name", ignore_duplicates=True).execute().data
+        ids.update((skill["name"], skill["id"]) for skill in added)
+        ids.update(find_skills(missing - ids.keys()))
+    return ids
 
 
 # Supabase answers a request with at most its max rows setting, 1,000 by default.
@@ -215,11 +261,8 @@ def get_next_swipe(user_id: str):
     # that the queries return, since a list of them would not fit in a URL.
     excluded_ids = swiped_ids(user_id) | {user_id}
 
-    my_links = supabase.table("user_skills").select("skill_id,type,skills(name)").eq("user_id", user_id)\
-        .execute().data
-    # A link without a skill, which the schema allows, or to a blank name, which
-    # older versions saved, never fits
-    my_skills = [row for row in my_links if row["skills"] is not None and row["skills"]["name"].strip()]
+    # A link to a blank name, which older versions saved, never fits
+    my_skills = [link for link in skill_links(user_id) if link["skills"]["name"].strip()]
     # People whose skills fit come first. After them, everyone else in id order.
     new_id = best_skill_fit(my_skills, excluded_ids)
     if new_id is None:

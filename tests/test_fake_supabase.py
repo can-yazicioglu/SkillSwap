@@ -114,6 +114,64 @@ def test_values_postgresql_cannot_store_are_refused(db, alice):
         assert error_code(lambda: db.table("user_skills").insert(row).execute()) == "22P02"
 
 
+def test_a_bulk_insert_saves_all_of_its_rows_or_none(db, fake, alice):
+    saved = db.table("skills").insert([{"name": "Go"}, {"name": "Rust"}]).execute().data
+    assert [row["name"] for row in saved] == ["Go", "Rust"]
+    assert saved[0]["id"] < saved[1]["id"]
+    assert error_code(lambda: db.table("skills").insert([{"name": "Zig"}, {"name": "Go"}]).execute()) == "23505"
+    assert error_code(lambda: db.table("skills").insert([{"name": "Lua"}, {"colour": "red"}]).execute()) == "PGRST204"
+    # The database numbers the rows in the order they were sent, not by name
+    db.table("skills").insert([{"name": "Zig"}, {"name": "Ada"}]).execute()
+    names = db.table("skills").select("name").order("id").execute().data
+    assert [row["name"] for row in names] == ["Go", "Rust", "Zig", "Ada"]
+
+
+def test_a_column_that_only_some_rows_of_a_bulk_insert_have_is_null_in_the_others(db, fake):
+    # The bio of a profile has a default, which an insert of one row uses
+    one, two, three = ({"id": f"00000000-0000-4000-8000-00000000000{number}", "username": f"user{number}"}
+                       for number in (1, 2, 3))
+    db.table("profiles").insert(one).execute()
+    db.table("profiles").insert([two, {**three, "bio": "Hi"}]).execute()
+    assert [row["bio"] for row in fake.rows("profiles")] == ["", None, "Hi"]
+
+
+def test_a_bulk_insert_can_skip_the_rows_whose_key_is_taken(db, fake, alice):
+    python = fake.insert("skills", {"name": "Python"})
+
+    def add(*names, on_conflict="name"):
+        rows = [{"name": name} for name in names]
+        return db.table("skills").upsert(rows, on_conflict=on_conflict, ignore_duplicates=True).execute().data
+
+    # Only the rows that were added are in the answer
+    assert [row["name"] for row in add("Go", "Python", "Rust", "Go")] == ["Go", "Rust"]
+    assert add("Python") == []
+    assert [row["name"] for row in fake.rows("skills")] == ["Python", "Go", "Rust"]
+    assert fake.rows("skills", name="Python") == [python]
+    # Other constraints still count, and the column must have a unique key
+    assert error_code(lambda: add("Zig", None)) == "23502"
+    link = {"user_id": alice.id, "skill_id": python["id"], "type": "teach"}
+    links = db.table("user_skills")
+    assert error_code(lambda: links.upsert([link], on_conflict="user_id", ignore_duplicates=True).execute()) == "42P10"
+    assert error_code(lambda: add("Zig", on_conflict="colour")) == "42703"
+    assert len(fake.rows("skills")) == 3
+
+
+def test_a_row_that_is_skipped_can_still_break_a_constraint(db, fake, alice, bob):
+    like = {"swiper_id": alice.id, "swiped_id": bob.id, "direction": "like"}
+    fake.insert("swipes", like)
+
+    def add(*rows, on_conflict="swiper_id,swiped_id"):
+        swipes = db.table("swipes").upsert(list(rows), on_conflict=on_conflict, ignore_duplicates=True)
+        return swipes.execute().data
+
+    # The key can name its columns in any order
+    assert add(like) == add(like, on_conflict="swiped_id,swiper_id") == []
+    assert error_code(lambda: add({**like, "direction": "maybe"})) == "23514"
+    assert error_code(lambda: add({**like, "direction": None})) == "23502"
+    # A null is equal to nothing, so a row with one in its key is never taken
+    assert len(add({**like, "swiper_id": None}, {**like, "swiper_id": None})) == 2
+
+
 def test_returned_like_creates_a_match_like_the_trigger(db, fake, alice, bob):
     db.table("swipes").insert({"swiper_id": bob.id, "swiped_id": alice.id, "direction": "like"}).execute()
     db.table("swipes").insert({"swiper_id": alice.id, "swiped_id": bob.id, "direction": "like"}).execute()
@@ -232,7 +290,8 @@ def test_requests_over_16_kb_fail_like_on_supabase(fake, settings, alice):
 UNSUPPORTED = {
     "upsert": lambda db: db.table("skills").upsert({"name": "Go"}),
     "upsert on a column": lambda db: db.table("skills").upsert({"name": "Go"}, on_conflict="name"),
-    "bulk insert": lambda db: db.table("skills").insert([{"name": "Go"}, {"name": "Rust"}]),
+    "upsert without a key": lambda db: db.table("skills").upsert({"name": "Go"}, ignore_duplicates=True),
+    "bulk insert with defaults": lambda db: db.table("skills").insert([{"name": "Go"}], default_to_null=False),
     "delete with cascades": lambda db: db.table("profiles").delete().eq("username", "alice"),
     "row count": lambda db: db.table("profiles").select("*", count="exact"),
     "alias": lambda db: db.table("profiles").select("name:username"),
@@ -260,3 +319,12 @@ def test_negated_top_level_logic_trees_fail_loudly(fake, settings):
             pytest.raises(UnsupportedRequest):
         http.get("/rest/v1/profiles?not.or=(username.eq.a,bio.is.null)",
                  headers={"apikey": key, "Authorization": f"Bearer {key}"})
+
+
+def test_a_bulk_insert_without_its_columns_fails_loudly(fake, settings):
+    # The client always names them
+    key = settings["SUPABASE_SECRET_KEY"]
+    with httpx.Client(transport=fake, base_url=settings["SUPABASE_URL"]) as http, \
+            pytest.raises(UnsupportedRequest):
+        http.post("/rest/v1/skills", json=[{"name": "Go"}],
+                  headers={"apikey": key, "Authorization": f"Bearer {key}"})

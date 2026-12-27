@@ -172,8 +172,8 @@ MAX_SKILL_LENGTH = 100
 MAX_BIO_LENGTH = 1000
 MAX_MESSAGE_LENGTH = 2000
 
-# Saving a profile takes database requests for each skill, so each list has a
-# limit. Repeated and blank names do not count, since they are dropped.
+# A swipe card shows both skill lists in full, so each has a limit. Repeated and
+# blank names do not count, since they are dropped.
 MAX_SKILLS = 50
 
 # What a report can say about the user it is about, in the reason column of the
