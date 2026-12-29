@@ -346,6 +346,27 @@ create index if not exists user_skills_user_id_idx on user_skills (user_id);
 create index if not exists user_skills_skill_id_type_idx on user_skills (skill_id, type);
 
 -- ------------------------------------------------------------
+-- The same skill in any spelling
+-- People write one skill in different ways, such as "python"
+-- and "Python". The skills table keeps every spelling, so each
+-- list shows what its owner wrote, and match_name is the same
+-- for all that differ only in capitals and spaces. The swipe
+-- queue finds people by it. A project made with an older
+-- version of this file gets it, also for the skills it has
+-- already, when the part from the "Create a match when a like
+-- is reciprocated" heading to the end of the file is run.
+-- ------------------------------------------------------------
+alter table skills add column if not exists match_name text
+    generated always as (lower(btrim(regexp_replace(name, '\s+', ' ', 'g')))) stored;
+
+comment on column skills.match_name is 'The name in small letters with single spaces, which the database '
+    'fills in itself. Skills with the same match_name are the same skill for the swipe queue.';
+
+-- Older versions of the API saved long names too, and the small letters of one
+-- can take more room than the usual kind of index has. A hash index takes any.
+create index if not exists skills_match_name_idx on skills using hash (match_name);
+
+-- ------------------------------------------------------------
 -- Let the API reach the tables
 -- The API reads and writes them with the secret key, whose role
 -- is service_role. Supabase used to open every new table to that

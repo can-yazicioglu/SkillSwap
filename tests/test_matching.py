@@ -1,5 +1,6 @@
 """The swipe queue, likes and passes, and mutual matches, through the API."""
 import dataclasses
+import itertools
 import uuid
 
 import pytest
@@ -244,10 +245,152 @@ def test_card_says_which_skills_fit_yours(api, alice, bob):
         "bob", ["Go", "Python"], ["Cooking"])
     assert (card["teach_skills"], card["learn_skills"]) == (["Go", "Rust", "Python"], ["Cooking", "Piano"])
 
-    # Skills match by their exact name, and only in the direction that helps
-    set_skills(api, alice, teach=["Rust"], learn=["python", "Piano"])
+    # Another skill whose name holds the same word does not fit, and a skill
+    # fits only in the direction that helps
+    set_skills(api, alice, teach=["Rust"], learn=["Python 3", "Piano"])
     card = next_card(api, alice)
     assert (card["can_teach_you"], card["wants_to_learn_from_you"]) == ([], [])
+
+
+def without_match_names(monkeypatch):
+    """Makes the database one set up with an older schema.sql, whose skills have no match_name"""
+    skills = fake_supabase.SCHEMA["skills"]
+    columns = {name: kind for name, kind in skills.columns.items() if name != "match_name"}
+    monkeypatch.setitem(fake_supabase.SCHEMA, "skills", dataclasses.replace(skills, columns=columns, generated={}))
+
+
+def test_a_skill_fits_whatever_its_capitals_and_spaces(api, fake, alice, bob, carol):
+    set_skills(api, alice, teach=["bass guitar", "Cooking"], learn=["python", "SPANISH"])
+    set_skills(api, bob, teach=["Spanish"])
+    set_skills(api, carol, teach=["PYTHON", "Rust"])
+    # Older versions of the API kept extra spaces
+    skill = fake.insert("skills", {"name": "Bass  Guitar"})
+    fake.insert("user_skills", {"user_id": carol.id, "skill_id": skill["id"], "type": "learn"})
+    card = next_card(api, alice)
+    # Carol comes first, and her card shows each skill the way she wrote it
+    assert (card["username"], card["can_teach_you"], card["wants_to_learn_from_you"]) == (
+        "carol", ["PYTHON"], ["Bass  Guitar"])
+    assert (card["teach_skills"], card["learn_skills"]) == (["PYTHON", "Rust"], ["Bass  Guitar"])
+    # Nobody's own lists change
+    assert api.get("/api/profile", headers=alice.headers).json()["learn_skills"] == ["python", "SPANISH"]
+    assert swipe(api, alice, carol.id, "pass").status_code == 200
+    card = next_card(api, alice)
+    assert (card["username"], card["can_teach_you"]) == ("bob", ["Spanish"])
+
+
+def test_two_spellings_in_one_list_count_as_one_skill(api, fake, alice, bob, carol):
+    # Older versions of the API saved both
+    set_skills(api, alice, learn=["Python", "Go"])
+    set_skills(api, carol, teach=["Go", "Python"])
+    for name in ("python", "Python", "PYTHON"):
+        [skill] = fake.rows("skills", name=name) or [fake.insert("skills", {"name": name})]
+        fake.insert("user_skills", {"user_id": bob.id, "skill_id": skill["id"], "type": "teach"})
+    assert queue_order(api, alice) == ["carol", "bob"]
+    fake.tables["swipes"].clear()
+    assert swipe(api, alice, carol.id, "pass").status_code == 200
+    card = next_card(api, alice)
+    assert (card["teach_skills"], card["can_teach_you"]) == (["python", "Python", "PYTHON"], ["python"])
+
+
+def test_a_database_without_match_names_fits_skills_by_their_exact_names(api, alice, bob, carol, monkeypatch):
+    # A project set up with an older schema.sql has no such column until it
+    # runs the upgrade
+    without_match_names(monkeypatch)
+    set_skills(api, alice, teach=["Cooking"], learn=["python", "Go"])
+    set_skills(api, bob, teach=["Python"], learn=["cooking"])
+    set_skills(api, carol, teach=["Go", "Python"], learn=["Cooking"])
+    card = next_card(api, alice)
+    assert (card["username"], card["can_teach_you"], card["wants_to_learn_from_you"]) == (
+        "carol", ["Go"], ["Cooking"])
+    assert swipe(api, alice, carol.id, "pass").status_code == 200
+    card = next_card(api, alice)
+    assert (card["username"], card["can_teach_you"], card["wants_to_learn_from_you"]) == ("bob", [], [])
+
+
+@pytest.mark.parametrize("character", ["x", '"', "\\", "\N{GRINNING FACE}"],
+                         ids=["letter", "quote", "backslash", "emoji"])
+def test_ranking_works_with_the_longest_skill_lists(api, alice, bob, carol, character):
+    # The names go into the URLs of the requests that look for their other
+    # spellings, where one character can take 12 bytes, and Supabase fails a
+    # request with more than 16 KB in its URL and headers
+    names = [str(number).ljust(main.MAX_SKILL_LENGTH, character) for number in range(100, 100 + 2 * main.MAX_SKILLS)]
+    offered, wanted = names[:main.MAX_SKILLS], names[main.MAX_SKILLS:]
+    set_skills(api, alice, teach=offered, learn=wanted)
+    first, second = sorted([bob, carol], key=lambda user: user.id)
+    # Two fitting skills whose names go out in different requests
+    set_skills(api, second, teach=[wanted[0], wanted[-1]])
+    set_skills(api, first, learn=[offered[-1]])
+    card = next_card(api, alice)
+    assert (card["username"], card["can_teach_you"]) == (second.username, [wanted[0], wanted[-1]])
+    assert swipe(api, alice, second.id, "pass").status_code == 200
+    card = next_card(api, alice)
+    assert (card["username"], card["wants_to_learn_from_you"]) == (first.username, [offered[-1]])
+
+
+def test_a_card_takes_a_few_requests_however_many_skills_you_have(api, fake, alice, bob):
+    set_skills(api, alice, teach=[f"Something to teach {number}" for number in range(main.MAX_SKILLS)],
+               learn=[f"Something to learn {number}" for number in range(main.MAX_SKILLS)])
+    set_skills(api, bob, teach=["something to learn 7"])
+    # Spellings stay in the table when nobody lists them any more, or when
+    # someone saves one after the other
+    fake.tables["skills"].extend({"id": number, "name": f"Unused {number}", "match_name": "something to learn 7"}
+                                 for number in range(10**6, 10**6 + 2 * database.PAGE_SIZE))
+    requests = []
+    fake.before_answer = lambda request: requests.append(request.url)
+    assert next_card(api, alice)["can_teach_you"] == ["something to learn 7"]
+    # The sign-in, who alice has swiped on, her skills, their other spellings,
+    # who teaches or learns them, bob's like, his skills and his profile
+    assert [url.path.rpartition("/")[2] for url in requests] == [
+        "user", "swipes", "user_skills", "skills", "user_skills", "user_skills", "swipes", "user_skills", "profiles"]
+    # Thousands of people can list a skill, so only the first one comes with it,
+    # and the order keeps PostgreSQL from reading all skills by their primary key
+    assert requests[3].params["user_skills.limit"] == "1"
+    assert requests[3].params["order"].startswith("id.asc.nullsfirst")
+
+
+def add_link(fake, user, name, kind):
+    """Adds a skill to one of the user's lists as older versions of the API did, without checking its name."""
+    [skill] = fake.rows("skills", name=name) or [fake.insert("skills", {"name": name})]
+    fake.insert("user_skills", {"user_id": user.id, "skill_id": skill["id"], "type": kind})
+
+
+@pytest.mark.parametrize("schema", ["current", "older"])
+def test_a_name_that_is_too_long_for_a_url_fits_when_it_is_exactly_the_same(api, fake, alice, bob, carol, monkeypatch,
+                                                                            schema):
+    python = "PYTHON"
+    if schema == "older":
+        without_match_names(monkeypatch)
+        python = "Python"
+    # Older versions of the API saved names of any length
+    long_name = "a" * 16_500
+    first, second = sorted([bob, carol], key=lambda user: user.id)
+    for user, kind, names in ((alice, "learn", ["Python", long_name]), (first, "learn", ["Go"]),
+                              (second, "teach", [python, long_name])):
+        for name in names:
+            add_link(fake, user, name, kind)
+    card = next_card(api, alice)
+    assert (card["username"], card["can_teach_you"]) == (second.username, [python, long_name])
+    # The other skills still fit without it
+    fake.tables["user_skills"].pop()
+    card = next_card(api, alice)
+    assert (card["username"], card["can_teach_you"]) == (second.username, [python])
+
+
+def test_a_skill_with_very_many_spellings_fits(api, fake, alice, bob, carol):
+    # 1,024 are more than one page of rows, and the ids are so long that all of
+    # them take more room than a URL has
+    fake.max_rows = 1000
+    spellings = ["".join(letters) for letters in itertools.product(*zip("basketball", "BASKETBALL"))]
+    fake.tables["skills"].extend({"id": skill_id, "name": name, "match_name": "basketball"}
+                                 for skill_id, name in enumerate(spellings, start=10**14))
+    first, second = sorted([bob, carol], key=lambda user: user.id)
+    # Each is in a list, here all in that of someone who does not fit
+    fake.tables["user_skills"].extend({"id": number, "user_id": first.id, "skill_id": skill["id"], "type": "teach"}
+                                      for number, skill in enumerate(fake.tables["skills"], start=10**6))
+    set_skills(api, alice, teach=[spellings[0]])
+    set_skills(api, second, learn=[spellings[-1]])
+    card = next_card(api, alice)
+    assert (card["username"], card["wants_to_learn_from_you"]) == (second.username, [spellings[-1]])
 
 
 def test_ranking_skips_people_already_swiped_and_falls_back_to_everyone_else(api, alice, bob, carol):

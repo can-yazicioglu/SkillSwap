@@ -2699,6 +2699,12 @@ def test_a_skill_is_listed_once_and_can_be_removed_with_the_keyboard(open_page, 
     expect(status).to_have_text("Go is already in this list")
     expect(page.locator(TEACH_INPUT)).to_have_value("")
     expect(page.locator(TEACH_TAGS)).to_have_count(3)
+    # Capitals and spaces make no other skill, and the page names the one in the list
+    page.fill(TEACH_INPUT, " cHESS ")
+    page.press(TEACH_INPUT, "Enter")
+    expect(status).to_have_text("Chess is already in this list")
+    expect(page.locator(TEACH_INPUT)).to_have_value("")
+    expect(page.locator(TEACH_TAGS)).to_have_text(["Python \u00d7", "Go \u00d7", "Chess \u00d7"])
 
     # The focus goes to the tag that takes the place of the removed one, then
     # to the last one, then to the Add button
@@ -2714,6 +2720,18 @@ def test_a_skill_is_listed_once_and_can_be_removed_with_the_keyboard(open_page, 
     page.keyboard.press("Enter")
     expect(page.locator(TEACH_TAGS)).to_have_count(0)
     expect(page.locator("#add-teach-btn")).to_be_focused()
+
+
+def test_an_empty_skill_field_adds_nothing(open_page, alice):
+    # Older versions could save a blank name
+    save_profile(alice.id, "", teach_skills=[" ", "Go"], learn_skills=[])
+    page = open_profile_setup(open_page, alice)
+    page.press(TEACH_INPUT, "Enter")
+    page.fill(TEACH_INPUT, "  ")
+    page.click("#add-teach-btn")
+    expect(page.locator(TEACH_TAGS)).to_have_count(2)
+    expect(page.locator("[role=status]")).to_have_text("")
+    assert page.evaluate("window.shownAlerts") == []
 
 
 def test_the_fields_of_the_profile_have_names(open_page, alice):

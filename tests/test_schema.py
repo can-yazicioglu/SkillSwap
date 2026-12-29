@@ -6,6 +6,8 @@ variables (PGHOST, PGPORT, PGUSER, PGPASSWORD) at it and set
 SKILLSWAP_TEST_POSTGRES=1. Without that the test is skipped locally, and it
 fails on CI, where it must always run.
 """
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -14,6 +16,8 @@ import uuid
 from pathlib import Path
 
 import pytest
+
+import fake_supabase
 
 ROOT = Path(__file__).resolve().parent.parent
 SQL = Path(__file__).resolve().parent / "sql"
@@ -273,6 +277,58 @@ def test_a_report_that_waits_for_the_lock_and_a_like_from_the_reporter_do_not_wa
     counts = psql("-tA", "-c", "select (select count(*) from matches), (select count(*) from reports)",
                   database=database)
     assert counts.stdout.split() == ["0|1"]
+
+
+def add_skills(database, names):
+    """Saves a skill for each of the names, in their order."""
+    literal = json.dumps(names, ensure_ascii=False).replace("'", "''")
+    added = psql("-c", "insert into skills (name) select name from json_array_elements_text("
+                       f"'{literal}') with ordinality as names (name, place) order by place", database=database)
+    assert added.returncode == 0, added.stderr
+
+
+def match_names(database):
+    result = psql("-tA", "-c", "select json_object_agg(name, match_name) from skills", database=database)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("setup", ["new", "upgraded"])
+def test_every_spelling_of_a_skill_gets_the_same_match_name(database, setup):
+    expected = {"Python": "python", "python": "python", " PYTHON ": "python", "Python 3": "python 3",
+                "Bass Guitar": "bass guitar", "\tbass \n  GUITAR": "bass guitar", "BassGuitar": "bassguitar",
+                "C++ (a, 'b')": "c++ (a, 'b')", "  ": ""}
+    # Before the upgrade a project has skills already
+    load_schema_with_alice_and_bob(database, "old" if setup == "upgraded" else "new")
+    add_skills(database, list(expected))
+    if setup == "upgraded":
+        for _ in range(2):
+            upgraded = psql("-c", upgrade_part(), database=database)
+            assert upgraded.returncode == 0, upgraded.stderr
+    assert match_names(database) == expected
+    # The in-memory Supabase of the other tests gives them the same
+    assert {name: fake_supabase.match_name(name) for name in expected} == expected
+
+    renamed = psql("-c", "update skills set name = 'RUST' where name = 'Python'", database=database)
+    assert renamed.returncode == 0, renamed.stderr
+    assert match_names(database)["RUST"] == "rust"
+    # Only the database writes it. 428C9 is generated_always.
+    written = psql("-v", "VERBOSITY=sqlstate", "-c", "insert into skills (name, match_name) values ('Go', 'go')",
+                   database=database)
+    assert written.stderr.split()[-1] == "428C9"
+
+
+def test_the_upgrade_takes_a_name_that_is_longer_in_small_letters(database):
+    # Older versions of the API saved any name that fits into the index of the
+    # names. This one just fits, and each of its first letters takes one byte
+    # more as a small letter.
+    load_schema_with_alice_and_bob(database, "old")
+    digits = "".join(hashlib.sha256(bytes([number])).hexdigest() for number in range(41))
+    long_name = "\N{LATIN CAPITAL LETTER A WITH STROKE}" * 40 + digits[:2608]
+    add_skills(database, [long_name])
+    upgraded = psql("-c", upgrade_part(), database=database)
+    assert upgraded.returncode == 0, upgraded.stderr
+    assert list(match_names(database)) == [long_name]
 
 
 def message(sender, receiver, content, message_id=None):

@@ -6,13 +6,13 @@ response parsing as in production. Only the server side is replaced.
 
 It answers the auth "get user" request and the PostgREST requests that
 backend/database.py makes: filters (eq, neq, comparisons, in, is.null, not
-and the or/and logic trees), select lists with many-to-one embedding,
-order, limit, offset, the max rows setting, single-row responses, inserts of
-one or many rows, which can skip rows that are there already, updates and
-deletes.
-The tables, defaults, constraints and the triggers on swipes, reports and
-messages mirror schema.sql, and the errors use the codes and HTTP statuses
-that PostgREST returns.
+and the or/and logic trees), select lists with many-to-one embedding and with
+inner joins of the rows that refer to a row, order, limit, offset, the max rows
+setting, single-row responses, inserts of one or many rows, which can skip rows
+that are there already, updates and deletes.
+The tables, defaults, generated columns, constraints and the triggers on
+swipes, reports and messages mirror schema.sql, and the errors use the codes
+and HTTP statuses that PostgREST returns.
 Like Supabase's gateway, it fails a request whose URL and headers hold more
 than 16 KB with a 520 error.
 The app's API routes run in a thread pool, so requests can arrive at the same
@@ -30,6 +30,7 @@ import json
 import re
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl
@@ -45,6 +46,9 @@ SKIP_DUPLICATES = "resolution=ignore-duplicates"
 SUPPORTED_PREFERENCES = {"return=representation", "return=minimal", SKIP_DUPLICATES}
 # Aliases and casts, JSON paths, join hints and spreads in a select list
 UNSUPPORTED_SELECT_MARKERS = (":", "->", "!", "...")
+# The one join hint that is supported, as in "user_skills!inner(id)" for skills.
+# It adds the rows that refer to a row, and leaves out a row without any.
+INNER_JOIN = re.compile(r"(\w+)!inner\(([\w,]+)\)")
 COMPARISONS = {
     "eq": lambda left, right: left == right,
     "neq": lambda left, right: left != right,
@@ -53,6 +57,17 @@ COMPARISONS = {
     "lt": lambda left, right: left < right,
     "lte": lambda left, right: left <= right,
 }
+
+
+def with_single_spaces(text: str) -> str:
+    # In Python \s has a few characters that it does not have in PostgreSQL with
+    # the locales of the C library, the no-break spaces among them
+    return re.sub(r"[^\S\x1c-\x1f\x85\u00a0\u2007\u202f]+", " ", text).strip(" ")
+
+
+def match_name(name: str | None) -> str | None:
+    """The name in small letters with single spaces, like the match_name column of skills."""
+    return None if name is None else with_single_spaces(name).lower()
 
 
 @dataclass(frozen=True)
@@ -67,6 +82,8 @@ class Table:
     defaults: dict[str, object] = field(default_factory=dict)
     # Pairs of columns that cannot hold the same value, like check (a <> b)
     different: tuple[tuple[str, str], ...] = ()
+    # Columns that the database makes from the others in the row
+    generated: dict[str, Callable[[dict], object]] = field(default_factory=dict)
 
 
 # Column types are "uuid", "identity" (bigint generated always as identity),
@@ -79,9 +96,10 @@ SCHEMA = {
         defaults={"bio": ""},
     ),
     "skills": Table(
-        columns={"id": "identity", "name": "text"},
+        columns={"id": "identity", "name": "text", "match_name": "text"},
         not_null=("name",),
         unique=(("id",), ("name",)),
+        generated={"match_name": lambda row: match_name(row["name"])},
     ),
     "user_skills": Table(
         columns={"id": "identity", "user_id": "uuid", "skill_id": "bigint", "type": "text"},
@@ -278,20 +296,29 @@ class FakeSupabase(httpx.BaseTransport):
         if preferences - SUPPORTED_PREFERENCES:
             raise UnsupportedRequest(f"Prefer: {', '.join(sorted(preferences - SUPPORTED_PREFERENCES))}")
         parameters = parse_qsl(request.url.query.decode(), keep_blank_values=True)
+        options = {name: value for name, value in parameters if name in RESERVED_PARAMETERS}
+        joined = [relation for relation, _ in INNER_JOIN.findall(options.get("select", ""))]
+        if joined and request.method != "GET":
+            raise UnsupportedRequest(f"{request.method} with an inner join")
+        # How many of the rows that refer to a row are added
+        limits = {name: int(value) for name, value in parameters if name in [f"{other}.limit" for other in joined]}
         for name, _ in parameters:
             # A dotted name is a negated logic tree (not.and, not.or), which would
-            # need three-valued logic, or an option for an embedded table
-            if "." in name or (name in INSERT_PARAMETERS and request.method != "POST"):
+            # need three-valued logic, or another option for an embedded table
+            if ("." in name and name not in limits) or (name in INSERT_PARAMETERS and request.method != "POST"):
                 raise UnsupportedRequest(f"query parameter {name}")
-        options = {name: value for name, value in parameters if name in RESERVED_PARAMETERS}
         predicates = [self._parse_filter(table_name, name, value)
-                      for name, value in parameters if name not in RESERVED_PARAMETERS]
+                      for name, value in parameters if name not in RESERVED_PARAMETERS | limits.keys()]
 
         def selected(row: dict) -> bool:
             return all(predicate(row) for predicate in predicates)
 
         if request.method == "GET":
             rows = [row for row in self.tables[table_name] if selected(row)]
+            for relation in joined:
+                column = self._referring_column(table_name, relation)
+                referred_to = {row[column] for row in self.tables[relation]}
+                rows = [row for row in rows if row["id"] in referred_to]
             rows = self._order(table_name, rows, options.get("order"))
             offset = int(options.get("offset", 0))
             if "limit" in options:
@@ -300,7 +327,7 @@ class FakeSupabase(httpx.BaseTransport):
                 rows = rows[offset:]
             if self.max_rows is not None:
                 rows = rows[:self.max_rows]
-            return self._respond(request, 200, self._project(table_name, rows, options.get("select", "*")))
+            return self._respond(request, 200, self._project(table_name, rows, options.get("select", "*"), limits))
 
         if request.method == "POST":
             if predicates:
@@ -429,13 +456,28 @@ class FakeSupabase(httpx.BaseTransport):
             rows = missing + present if nulls_first else present + missing
         return rows
 
-    def _project(self, table_name: str, rows: list[dict], select: str) -> list[dict]:
+    def _referring_column(self, table_name: str, relation: str) -> str:
+        """The column of the relation that refers to the table."""
+        references = SCHEMA[relation].references if relation in SCHEMA else {}
+        for column, target in references.items():
+            if target == table_name:
+                return column
+        raise UnsupportedRequest(f"an inner join of {table_name} with {relation}")
+
+    def _project(self, table_name: str, rows: list[dict], select: str, limits: dict | None = None) -> list[dict]:
         result = [{} for _ in rows]
         for item in _split_top_level(select):
             item = item.strip()
-            if any(marker in item for marker in UNSUPPORTED_SELECT_MARKERS):
+            if join := INNER_JOIN.fullmatch(item):
+                relation, columns = join.groups()
+                column = self._referring_column(table_name, relation)
+                limit = (limits or {}).get(f"{relation}.limit")
+                for output, row in zip(result, rows):
+                    referring = [other for other in self.tables[relation] if other[column] == row["id"]]
+                    output[relation] = self._project(relation, referring[:limit], columns)
+            elif any(marker in item for marker in UNSUPPORTED_SELECT_MARKERS):
                 raise UnsupportedRequest(f"select item {item}")
-            if item == "*":
+            elif item == "*":
                 for output, row in zip(result, rows):
                     output.update(row)
             elif "(" in item and item.endswith(")"):
@@ -509,7 +551,7 @@ class FakeSupabase(httpx.BaseTransport):
     def _update_rows(self, table_name: str, rows: list[dict], changes: dict) -> None:
         # Check every changed row before changing any, so a failed update changes nothing.
         values = self._coerce(table_name, changes, inserting=False)
-        candidates = [{**row, **values} for row in rows]
+        candidates = [self._with_generated(table_name, {**row, **values}) for row in rows]
         for row, candidate in zip(rows, candidates):
             self._check_row(table_name, candidate, ignore=row)
         for row, candidate in zip(rows, candidates):
@@ -523,7 +565,7 @@ class FakeSupabase(httpx.BaseTransport):
                 raise PostgrestError(400, "PGRST204",
                                      f"Could not find the '{column}' column of '{table_name}' in the schema cache")
             column_type = table.columns[column]
-            if column_type == "identity":
+            if column_type == "identity" or column in table.generated:
                 message = (f'cannot insert a non-DEFAULT value into column "{column}"' if inserting
                            else f'column "{column}" can only be updated to DEFAULT')
                 raise PostgrestError(400, "428C9", message)
@@ -543,7 +585,11 @@ class FakeSupabase(httpx.BaseTransport):
                 complete[column] = self._now()
             else:
                 complete[column] = table.defaults.get(column)
-        return complete
+        return self._with_generated(table_name, complete)
+
+    def _with_generated(self, table_name: str, row: dict) -> dict:
+        generated = SCHEMA[table_name].generated
+        return {**row, **{column: make(row) for column, make in generated.items()}}
 
     def _check_values(self, table_name: str, row: dict) -> None:
         """The constraints that need only the row itself"""

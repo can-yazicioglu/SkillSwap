@@ -2,6 +2,7 @@ import os
 import threading
 import unicodedata
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 import httpx
 from dotenv import load_dotenv
@@ -65,19 +66,36 @@ def find_profile(column: str, value: str):
 
 
 def skill_links(user_id: str) -> list:
-    """Returns the rows that link the user to skills, each with its skill's name, in the order of their lists.
+    """Returns the rows that link the user to skills, each with its skill, in the order of their lists.
 
     save_profile saves the links in that order, so their ids give it. A link
-    without a skill, which the schema allows, is left out.
+    without a skill, which the schema allows, is left out. The skill comes with
+    all of its columns, since match_name is missing in a database set up with an
+    older schema.sql.
     """
-    links = supabase.table("user_skills").select("skill_id,type,skills(name)").eq("user_id", user_id)\
+    links = supabase.table("user_skills").select("skill_id,type,skills(*)").eq("user_id", user_id)\
         .order("id").execute().data
     return [link for link in links if link["skills"] is not None]
 
 
-def get_profile(user_id: str):
+def match_name(skill: dict) -> str:
+    """The name that the swipe queue compares, which is the same for every spelling of a skill.
+
+    The database makes it from the name, without capitals and extra spaces. One
+    set up with an older schema.sql has none until the upgrade in the README is
+    run, and until then only skills with exactly the same name fit.
+    """
+    return skill.get("match_name", skill["name"])
+
+
+def match_names(links: list, kind: str) -> set:
+    """The names that the swipe queue compares of the skills of this kind (teach or learn) in links."""
+    return {match_name(link["skills"]) for link in links if link["type"] == kind}
+
+
+def profile_with_skills(user_id: str, links: list) -> dict:
+    """Returns the user's profile with the names of the skills in links, or raises NotFoundError."""
     profile = find_profile("id", user_id)
-    links = skill_links(user_id)
 
     def skill_names(skill_type: str) -> list:
         # Each name once. Older versions of the API could link a skill to a user
@@ -91,6 +109,10 @@ def get_profile(user_id: str):
         "teach_skills": skill_names("teach"),
         "learn_skills": skill_names("learn")
     }
+
+
+def get_profile(user_id: str):
+    return profile_with_skills(user_id, skill_links(user_id))
 
 
 def save_profile(user_id: str, bio: str, teach_skills: list, learn_skills: list):
@@ -128,18 +150,40 @@ def save_profile(user_id: str, bio: str, teach_skills: list, learn_skills: list)
         old_links.execute()
 
 
-# A name goes into the URL of a lookup, where a character takes up to 12 bytes.
-# So 10 names of 100 characters stay under the 16 KB that Supabase allows for a
-# request's URL and headers.
-SKILL_NAMES_PER_REQUEST = 10
+# Supabase fails a request that has more than 16 KB in its URL and headers with
+# a 520 error. The skill names that a request looks for go into its URL, so they
+# are sent in batches that take at most this many bytes there. A character takes
+# up to 12, so any ten names of 100 characters fit into one batch.
+NAME_BYTES_PER_REQUEST = 12_500
+
+
+def name_batches(names):
+    """Splits skill names, sorted, into lists that each fit into the URL of one request.
+
+    A name that is too long for any request is left out. Only older versions of
+    the API saved such names.
+    """
+    batch, batch_bytes = [], 0
+    for name in sorted(names):
+        # A name can have quotes around it and backslashes before some of its
+        # characters, and a comma goes before it
+        in_filter = ',"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        name_bytes = len(quote(in_filter, safe=""))
+        if name_bytes > NAME_BYTES_PER_REQUEST:
+            continue
+        if batch and batch_bytes + name_bytes > NAME_BYTES_PER_REQUEST:
+            yield batch
+            batch, batch_bytes = [], 0
+        batch.append(name)
+        batch_bytes += name_bytes
+    if batch:
+        yield batch
 
 
 def find_skills(names: set) -> dict:
     """Maps the names among these that a skill has to the id of that skill."""
-    names = sorted(names)
     ids = {}
-    for start in range(0, len(names), SKILL_NAMES_PER_REQUEST):
-        batch = names[start:start + SKILL_NAMES_PER_REQUEST]
+    for batch in name_batches(names):
         skills = supabase.table("skills").select("id,name").in_("name", batch).execute().data
         ids.update((skill["name"], skill["id"]) for skill in skills)
     return ids
@@ -166,10 +210,9 @@ def find_or_add_skills(names: set) -> dict:
 # page ends them, so that setting must not be lower than this.
 PAGE_SIZE = 1000
 
-# Supabase fails a request that has more than 16 KB in its URL and headers with
-# a 520 error. A list of ids in a filter goes into the URL, at 39 bytes per user
-# id, so lists that grow with use, such as everyone a user has swiped on, are
-# never sent whole. 200 user ids take about 8 KB.
+# A list of ids in a filter goes into the URL too, at 39 bytes per user id, so
+# lists that grow with use, such as everyone a user has swiped on, are never
+# sent whole. 200 user ids take about 8 KB.
 IDS_PER_REQUEST = 200
 
 
@@ -190,39 +233,67 @@ def rows_in_pages(query, after=None, size=None):
         after = rows[-1]["id"]
 
 
-def people_linked_to(skill_ids: list, kind: str, excluded_ids: set) -> dict:
-    """Maps each person who teaches or learns (kind) any of these skills to the ones they do.
+def every_spelling(links: list) -> dict:
+    """Maps the ids of the skills in links and of all other spellings of them to the names that the queue compares.
 
-    People in excluded_ids and links without a user are left out.
+    Spellings that are in nobody's list are left out. The skills table keeps
+    every one that was ever saved, so there can be very many of those.
+    """
+    names = {link["skill_id"]: match_name(link["skills"]) for link in links}
+    if any("match_name" in link["skills"] for link in links):
+        for batch in name_batches(set(names.values())):
+            # One entry is enough to see that a skill is in someone's list. No id
+            # is null, but without nullsfirst PostgreSQL may read the whole skills
+            # table by its primary key instead of using the index on match_name
+            skills = rows_in_pages(lambda: supabase.table("skills").select("id,match_name,user_skills!inner(id)")
+                                   .limit(1, foreign_table="user_skills").in_("match_name", batch)
+                                   .order("id", nullsfirst=True))
+            names.update((skill["id"], skill["match_name"]) for skill in skills)
+    return names
+
+
+def people_linked_to(skills: dict, kind: str, excluded_ids: set) -> dict:
+    """Maps each person who teaches or learns (kind) any of these skills to the names of the ones they do.
+
+    skills maps the ids of skills to their names, which are the same for every
+    spelling of a skill. People in excluded_ids and links without a user are
+    left out.
     """
     people = {}
-    if not skill_ids:
-        return people
-    links = rows_in_pages(lambda: supabase.table("user_skills").select("id,user_id,skill_id").eq("type", kind)
-                          .in_("skill_id", skill_ids))
-    for row in links:
-        # Left out here rather than in the query, whose URL cannot hold a long list
-        if row["user_id"] is None or row["user_id"] in excluded_ids:
-            continue
-        # A set, since older versions of the API could link a skill to a user twice
-        people.setdefault(row["user_id"], set()).add(row["skill_id"])
+    skill_ids = sorted(skills)
+    for start in range(0, len(skill_ids), IDS_PER_REQUEST):
+        batch = skill_ids[start:start + IDS_PER_REQUEST]
+        links = rows_in_pages(lambda: supabase.table("user_skills").select("id,user_id,skill_id").eq("type", kind)
+                              .in_("skill_id", batch))
+        for row in links:
+            # Left out here rather than in the query, whose URL cannot hold a long list
+            if row["user_id"] is None or row["user_id"] in excluded_ids:
+                continue
+            # A set, since someone can list two spellings of a skill, and older
+            # versions of the API could link a skill to a user twice
+            people.setdefault(row["user_id"], set()).add(skills[row["skill_id"]])
     return people
 
 
-def best_skill_fit(skill_rows: list, excluded_ids: set):
-    """Returns the id of the person whose skills fit best with these skill rows, or None.
+def best_skill_fit(links: list, excluded_ids: set):
+    """Returns the id of the person whose skills fit best with the skills in links, or None.
 
-    skill_rows are the user_skills rows that link one user to a skill. A two-way
-    swap, someone who teaches a skill the user wants to learn and wants to learn
-    a skill the user teaches, comes first. Then more fitting skills rank higher,
-    counting both directions. For an equal count, whoever can teach the user more
-    comes first, then the smaller id. People in excluded_ids and people with no
-    fitting skill are left out.
+    links are the rows that link one user to skills. A two-way swap, someone who
+    teaches a skill the user wants to learn and wants to learn a skill the user
+    teaches, comes first. Then more fitting skills rank higher, counting both
+    directions. For an equal count, whoever can teach the user more comes first,
+    then the smaller id. People in excluded_ids and people with no fitting skill
+    are left out.
     """
-    wanted = sorted({row["skill_id"] for row in skill_rows if row["type"] == "learn"})
-    offered = sorted({row["skill_id"] for row in skill_rows if row["type"] == "teach"})
-    can_teach = people_linked_to(wanted, "teach", excluded_ids)
-    wants_to_learn = people_linked_to(offered, "learn", excluded_ids)
+    skills = every_spelling(links)
+
+    def people_who(kind: str, my_kind: str) -> dict:
+        my_names = match_names(links, my_kind)
+        return people_linked_to({skill_id: name for skill_id, name in skills.items() if name in my_names},
+                                kind, excluded_ids)
+
+    can_teach = people_who("teach", my_kind="learn")
+    wants_to_learn = people_who("learn", my_kind="teach")
 
     def fit(person: str):
         teach_count = len(can_teach.get(person, ()))
@@ -233,9 +304,14 @@ def best_skill_fit(skill_rows: list, excluded_ids: set):
     return max(sorted(can_teach.keys() | wants_to_learn.keys()), key=fit, default=None)
 
 
-def skills_in_common(theirs: list, mine: set) -> list:
-    """Returns the skill names in theirs that are also in mine, once each, in their order."""
-    return list(dict.fromkeys(name for name in theirs if name in mine))
+def fitting_skills(links: list, kind: str, names: set) -> list:
+    """Returns the skills of this kind in links that match any of the names, once each, as they are written there."""
+    fitting = {}
+    for link in links:
+        name = match_name(link["skills"])
+        if link["type"] == kind and name in names:
+            fitting.setdefault(name, link["skills"]["name"])
+    return list(fitting.values())
 
 
 def swiped_ids(user_id: str) -> set:
@@ -273,16 +349,13 @@ def get_next_swipe(user_id: str):
     match_data = supabase.table("swipes").select("*").eq("swiper_id", new_id).eq("swiped_id", user_id)\
         .eq("direction", "like").execute()
     is_match = len(match_data.data) > 0
-    card = get_profile(new_id)
-    my_names = {"teach": set(), "learn": set()}
-    for row in my_skills:
-        my_names[row["type"]].add(row["skills"]["name"])
+    their_skills = skill_links(new_id)
     return {
         "id": new_id,
         "is_match": is_match,
-        **card,
-        "can_teach_you": skills_in_common(card["teach_skills"], my_names["learn"]),
-        "wants_to_learn_from_you": skills_in_common(card["learn_skills"], my_names["teach"]),
+        **profile_with_skills(new_id, their_skills),
+        "can_teach_you": fitting_skills(their_skills, "teach", match_names(my_skills, "learn")),
+        "wants_to_learn_from_you": fitting_skills(their_skills, "learn", match_names(my_skills, "teach")),
     }
 
 

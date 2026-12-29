@@ -200,22 +200,26 @@ class ProfileUpdate(BaseModel):
     @field_validator("teach_skills", "learn_skills")
     @classmethod
     def clean_skills(cls, skills: list[str], info: ValidationInfo) -> list[str]:
-        """Trims each skill name and drops blank and repeated ones, keeping their order."""
+        """Drops extra spaces from the skill names and drops blank and repeated ones, keeping their order.
+
+        Names that differ only in capitals are one skill, as in the swipe
+        queue, and the first of them stays.
+        """
         # A dict keeps the order and finds a repeated name at once, however
         # long the list that was sent
         cleaned = {}
         for skill in skills:
-            name = skill.strip()
+            name = " ".join(skill.split())
             if len(name) > MAX_SKILL_LENGTH:
                 raise PydanticCustomError(
                     "skill_too_long", f"A skill name can have at most {MAX_SKILL_LENGTH} characters")
-            if name and name not in cleaned:
+            if name and name.lower() not in cleaned:
                 if len(cleaned) == MAX_SKILLS:
                     kind = "teach" if info.field_name == "teach_skills" else "learn"
                     raise PydanticCustomError(
                         "too_many_skills", f"You can list at most {MAX_SKILLS} skills to {kind}")
-                cleaned[name] = None
-        return list(cleaned)
+                cleaned[name.lower()] = name
+        return list(cleaned.values())
 
 
 class SwipeRequest(BaseModel):

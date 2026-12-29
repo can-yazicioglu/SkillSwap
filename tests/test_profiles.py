@@ -272,7 +272,7 @@ def test_a_skill_that_is_linked_twice_is_shown_once(api, fake, alice, bob):
 
 def test_skill_names_can_have_any_characters(api, fake, alice, bob):
     # These mean something in a URL or in a list of values in a filter
-    names = ['say "hi"', '"Go"', "a,b", "C:\\new", "(1+1)", "R&B", "50% off?", "C#", "null", "{x}", "two\nlines", "日本"]
+    names = ['say "hi"', '"Go"', "a,b", "C:\\new", "(1+1)", "R&B", "50% off?", "C#", "null", "{x}", "a\x07b", "日本"]
     assert save(api, alice, teach_skills=names, learn_skills=names[::-1]).status_code == 200
     # They are all found again for Bob
     assert save(api, bob, teach_skills=names[::-1], learn_skills=names).status_code == 200
@@ -289,11 +289,23 @@ def test_a_link_without_a_skill_is_left_out(api, fake, alice):
     assert (profile["teach_skills"], profile["learn_skills"]) == (["Python"], ["Go"])
 
 
-def test_skill_names_are_trimmed_and_blank_or_repeated_ones_dropped(api, fake, alice):
-    save(api, alice, teach_skills=[" Python ", "Python", "", "  "], learn_skills=["Go", "Go "])
+def test_skill_names_lose_extra_spaces_and_blank_or_repeated_ones_are_dropped(api, fake, alice):
+    save(api, alice, teach_skills=[" Python ", "Python", "", "  "], learn_skills=["Go", "Go ", " Bass \u00a0Guitar"])
     profile = api.get("/api/profile", headers=alice.headers).json()
-    assert (profile["teach_skills"], profile["learn_skills"]) == (["Python"], ["Go"])
-    assert sorted(row["name"] for row in fake.rows("skills")) == ["Go", "Python"]
+    assert (profile["teach_skills"], profile["learn_skills"]) == (["Python"], ["Go", "Bass Guitar"])
+    assert sorted(row["name"] for row in fake.rows("skills")) == ["Bass Guitar", "Go", "Python"]
+
+
+def test_a_skill_in_another_spelling_is_a_repeat_in_one_list(api, fake, alice, bob):
+    # Names that differ only in capitals and spaces are one skill for the swipe
+    # queue, so a list keeps the first of them
+    save(api, alice, teach_skills=["Guitar", "guitar", " GUITAR ", "Bass  Guitar", "bass guitar"],
+         learn_skills=["guitar", "Guitar"])
+    assert skill_lists(api, alice) == (["Guitar", "Bass Guitar"], ["guitar"])
+    # Everyone's list shows the spelling that they wrote
+    save(api, bob, teach_skills=["GUITAR"])
+    assert skill_lists(api, bob) == (["GUITAR"], [])
+    assert sorted(row["name"] for row in fake.rows("skills")) == ["Bass Guitar", "GUITAR", "Guitar", "guitar"]
 
 
 def test_skill_names_have_a_length_limit(api, alice):
@@ -329,7 +341,7 @@ def test_a_bio_has_a_length_limit(api, alice):
 def test_each_skill_list_has_a_limit(api, fake, alice, field, kind):
     names = [f"Skill {number}" for number in range(main.MAX_SKILLS)]
     # Repeated and blank names are dropped, so they do not count
-    assert save(api, alice, **{field: [*names, " Skill 0 ", "Skill 1", "", "  "]}).status_code == 200
+    assert save(api, alice, **{field: [*names, " Skill 0 ", "Skill 1", "SKILL  2", "", "  "]}).status_code == 200
     response = save(api, alice, **{field: [*names, "One more"]})
     assert response.status_code == 422
     assert response.json()["detail"][0]["msg"] == f"You can list at most 50 skills to {kind}"

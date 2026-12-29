@@ -47,6 +47,20 @@ def test_a_null_is_never_in_or_not_in_a_list(db, fake, alice, bob):
     assert sorted(row["user_id"] for row in rows) == sorted([alice.id, bob.id])
 
 
+def test_an_inner_join_leaves_out_the_rows_that_none_refer_to(db, fake, alice, bob):
+    ids = [fake.insert("skills", {"name": name})["id"] for name in ("Go", "Rust", "Zig")]
+    links = [fake.insert("user_skills", {"user_id": user.id, "skill_id": skill_id, "type": "teach"})["id"]
+             for user, skill_id in ((alice, ids[2]), (bob, ids[2]), (bob, ids[0]), (alice, None))]
+    skills = db.table("skills").select("name,user_skills!inner(id)").order("id")
+    assert skills.execute().data == [
+        {"name": "Go", "user_skills": [{"id": links[2]}]},
+        {"name": "Zig", "user_skills": [{"id": links[0]}, {"id": links[1]}]}]
+    # The limit of the rows that refer to a row, and the one of the rows themselves
+    skills = db.table("skills").select("name,user_skills!inner(id)").order("id").limit(1, foreign_table="user_skills")
+    assert [len(skill["user_skills"]) for skill in skills.execute().data] == [1, 1]
+    assert [skill["name"] for skill in skills.gt("id", ids[0]).limit(1).execute().data] == ["Zig"]
+
+
 def test_max_rows_caps_every_read(db, fake, alice, bob, carol):
     fake.max_rows = 2
     profiles = db.table("profiles").select("username").order("username")
@@ -260,6 +274,14 @@ def test_embedded_skill_names(db, fake, alice):
     assert rows == [{"type": "teach", "skills": {"name": "Go"}}]
 
 
+def test_the_database_makes_the_match_name_of_a_skill(db, fake):
+    saved = db.table("skills").insert({"name": " Bass \n GUITAR "}).execute().data[0]
+    assert (saved["name"], saved["match_name"]) == (" Bass \n GUITAR ", "bass guitar")
+    fake.update("skills", {"name": "Double Bass"}, id=saved["id"])
+    assert fake.rows("skills")[0]["match_name"] == "double bass"
+    assert error_code(lambda: db.table("skills").insert({"name": "Go", "match_name": "go"}).execute()) == "428C9"
+
+
 def test_requests_without_the_secret_key_are_refused(fake, settings):
     # A Supabase project from before 2026 answers the publishable key with no
     # rows, since row level security hides them all. A newer one refuses it, and
@@ -300,6 +322,10 @@ UNSUPPORTED = {
     "json path": lambda db: db.table("profiles").select("bio->>x"),
     "join hint": lambda db: db.table("user_skills").select("type, skills!inner(name)"),
     "one-to-many embedding": lambda db: db.table("skills").select("name, user_skills(type)"),
+    "embedded limit": lambda db: db.table("user_skills").select("type, skills(name)").limit(
+        1, foreign_table="skills"),
+    "embedded order": lambda db: db.table("skills").select("name, user_skills!inner(id)").order(
+        "id", foreign_table="user_skills"),
     "embedded filter": lambda db: db.table("user_skills").select("type, skills(name)").eq("skills.name", "Go"),
     "negated logic tree": lambda db: db.table("profiles").select("*").or_(
         "bio.is.null,not.and(username.eq.a,bio.eq.b)"),

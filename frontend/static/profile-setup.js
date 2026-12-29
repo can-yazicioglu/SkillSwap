@@ -19,6 +19,12 @@ skillStatus.className = 'visually-hidden';
 skillStatus.setAttribute('role', 'status');
 card.before(skillStatus);
 
+// The same for every way to write a skill that differs only in capitals and
+// spaces. For the server those are one skill, so a list has each of them once.
+function matchName(skill) {
+  return skill.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
 // One of the two skill lists: its skills, shown as tags, and the field and the
 // Add button for the next one. type is "teach" or "learn".
 function createSkillList(type) {
@@ -59,11 +65,19 @@ function createSkillList(type) {
     (buttons[index] ?? buttons[buttons.length - 1] ?? addButton).focus();
   }
 
+  // The skill in the list that is the same as this one, as it is written in the
+  // list, or undefined. An empty field is no skill, not even next to a blank
+  // name that an older version saved.
+  function findListed(skill) {
+    const name = matchName(skill);
+    return name ? skills.find((listed) => matchName(listed) === name) : undefined;
+  }
+
   // Moves the skill in the field to the list. Returns false, and leaves the
   // skill in the field, when the list has no room for it.
   function addTyped() {
     const skill = input.value.trim();
-    if (skill && !skills.includes(skill)) {
+    if (skill && !findListed(skill)) {
       if (skills.length >= MAX_SKILLS) {
         showAlert(`You can list at most ${MAX_SKILLS} skills to ${type}`, 'error');
         input.focus();
@@ -77,9 +91,9 @@ function createSkillList(type) {
   }
 
   function handleAdd() {
-    const skill = input.value.trim();
-    if (skills.includes(skill)) {
-      skillStatus.textContent = `${skill} is already in this list`;
+    const listed = findListed(input.value);
+    if (listed) {
+      skillStatus.textContent = `${listed} is already in this list`;
       showAlert(skillStatus.textContent);
     }
     addTyped();
