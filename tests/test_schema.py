@@ -1,9 +1,10 @@
 """Runs schema.sql on a real PostgreSQL server and checks its tables and triggers.
 
 This needs psql and a server where the test may create and drop a throwaway
-database. Point the standard libpq variables (PGHOST, PGPORT, PGUSER,
-PGPASSWORD) at it and set SKILLSWAP_TEST_POSTGRES=1. Without that the test is
-skipped locally, and it fails on CI, where it must always run.
+database and add the roles that Supabase has. Point the standard libpq
+variables (PGHOST, PGPORT, PGUSER, PGPASSWORD) at it and set
+SKILLSWAP_TEST_POSTGRES=1. Without that the test is skipped locally, and it
+fails on CI, where it must always run.
 """
 import os
 import shutil
@@ -132,6 +133,56 @@ def load_schema_with_alice_and_bob(database, setup="new"):
     if setup == "upgraded":
         upgraded = psql("-c", upgrade_part(), database=database)
         assert upgraded.returncode == 0, upgraded.stderr
+
+
+# In PostgreSQL only its owner can use a new table, and since 2026 Supabase by
+# default no longer lets its own roles read or write one either. So the API,
+# whose secret key has the role service_role, reaches only what schema.sql opens
+# to that role.
+
+@pytest.mark.parametrize("setup", ["new", "upgraded"])
+def test_every_table_is_open_to_the_secret_key_and_closed_to_the_publishable_key(database, setup):
+    load_schema_with_alice_and_bob(database, setup)
+    # In a project from before that, only row level security keeps the publishable key out
+    tables = psql("-tA", "-c", "select relname from pg_class where relnamespace = 'public'::regnamespace"
+                               " and relkind = 'r' and relrowsecurity", database=database).stdout.split()
+    assert len(tables) == 7
+    rights = psql("-tA", "-F", " ", "-c", """
+        select role, relname, privilege
+        from pg_class,
+             unnest(array['anon', 'authenticated', 'service_role']) as role,
+             unnest(array['select', 'insert', 'update', 'delete', 'truncate', 'references', 'trigger']) as privilege
+        where relnamespace = 'public'::regnamespace and relkind = 'r'
+          and has_table_privilege(role, pg_class.oid, privilege)""", database=database)
+    assert rights.returncode == 0, rights.stderr
+    assert sorted(rights.stdout.splitlines()) == sorted(
+        f"service_role {table} {privilege}"
+        for table in tables for privilege in ("select", "insert", "update", "delete"))
+
+
+@pytest.mark.parametrize("setup", ["new", "upgraded"])
+def test_the_secret_key_can_do_what_the_api_does(database, setup):
+    load_schema_with_alice_and_bob(database, setup)
+
+    def as_secret_key(sql):
+        result = psql("-tA", "-c", "set role service_role", "-c", sql, database=database)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.split()
+
+    as_secret_key(f"update profiles set bio = 'Hi' where id = '{ALICE}';\n"
+                  "insert into skills (name) values ('Guitar');\n"
+                  f"insert into user_skills (user_id, skill_id, type) select '{ALICE}', id, 'teach' from skills;\n"
+                  + like(ALICE, BOB) + like(BOB, ALICE) + message(ALICE, BOB, "Hello"))
+    # Row level security hides no row from it, and the triggers work as before
+    counts = ("select (select count(*) from profiles where bio = 'Hi'), (select count(*) from user_skills), "
+              "(select count(*) from swipes where direction = 'like'), "
+              "(select count(*) from matches where last_message_id = (select id from messages)), "
+              "(select count(*) from reports)")
+    assert as_secret_key(counts) == ["1|1|2|1|0"]
+    as_secret_key("delete from user_skills;\n" + report(ALICE, BOB))
+    assert as_secret_key(counts) == ["1|0|1|0|1"]
+    # As an unmatch does
+    as_secret_key("delete from matches")
 
 
 def save_at_the_same_moment(database, session, first_sql, second_sql):

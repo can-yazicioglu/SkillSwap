@@ -261,8 +261,9 @@ def test_embedded_skill_names(db, fake, alice):
 
 
 def test_requests_without_the_secret_key_are_refused(fake, settings):
-    # Real PostgREST answers the publishable key with no rows, since row level
-    # security hides them all. The fake refuses it, so using the wrong key fails loudly.
+    # A Supabase project from before 2026 answers the publishable key with no
+    # rows, since row level security hides them all. A newer one refuses it, and
+    # so does the fake, so using the wrong key fails loudly.
     with httpx.Client(transport=fake) as http:
         public = create_client(settings["SUPABASE_URL"], settings["SUPABASE_PUBLISHABLE_KEY"],
                                options=SyncClientOptions(httpx_client=http))

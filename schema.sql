@@ -336,4 +336,17 @@ where ((matches.user1_id = newest.first_id and matches.user2_id = newest.second_
     or (matches.user1_id = newest.second_id and matches.user2_id = newest.first_id))
   and (matches.last_message_id is null or matches.last_message_id < newest.id);
 
+-- ------------------------------------------------------------
+-- Let the API reach the tables
+-- The API reads and writes them with the secret key, whose role
+-- is service_role. Supabase used to open every new table to that
+-- role by itself. Since 2026 it no longer does so by default, and
+-- without this every request of the API in a new project would
+-- fail with "permission denied for table". The roles of the
+-- publishable key, anon and authenticated, get nothing here.
+-- ------------------------------------------------------------
+grant select, insert, update, delete
+    on profiles, skills, user_skills, swipes, matches, messages, reports
+    to service_role;
+
 notify pgrst, 'reload schema';
