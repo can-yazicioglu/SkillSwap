@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 import fake_supabase
+import test_suggestions
 
 ROOT = Path(__file__).resolve().parent.parent
 SQL = Path(__file__).resolve().parent / "sql"
@@ -329,6 +330,49 @@ def test_the_upgrade_takes_a_name_that_is_longer_in_small_letters(database):
     upgraded = psql("-c", upgrade_part(), database=database)
     assert upgraded.returncode == 0, upgraded.stderr
     assert list(match_names(database)) == [long_name]
+
+
+@pytest.mark.parametrize("setup", ["new", "upgraded"])
+def test_postgresql_suggests_the_same_skills_as_the_in_memory_supabase(database, setup):
+    load_schema_with_alice_and_bob(database, setup)
+    ids = {"alice": ALICE, "bob": BOB}
+    for number, name in enumerate(test_suggestions.LISTS.keys() - ids.keys()):
+        ids[name] = f"00000000-0000-4000-8000-{number:012}"
+        added = psql("-c", f"insert into auth.users (id, email) values ('{ids[name]}', '{name}@example.com')",
+                     database=database)
+        assert added.returncode == 0, added.stderr
+    add_skills(database, list(dict.fromkeys(skill for _, skill, _ in test_suggestions.links())))
+    linked = psql("-c", "".join(
+        f"insert into user_skills (user_id, skill_id, type) select '{ids[person]}', id, '{kind}' from skills"
+        f" where name = '{skill}';\n" for person, skill, kind in test_suggestions.links()), database=database)
+    assert linked.returncode == 0, linked.stderr
+
+    result = psql("-tA", "-c", "set role service_role", "-c", f"""
+        select json_agg((select coalesce(json_agg(json_build_array(name, teachers, learners)), '[]')
+                         from suggest_skills(search ->> 1, '{ALICE}', search ->> 0, 20)))
+        from json_array_elements('{json.dumps(list(test_suggestions.SUGGESTIONS))}') as search""", database=database)
+    assert result.returncode == 0, result.stderr
+    found = [[tuple(suggestion) for suggestion in suggestions] for suggestions in json.loads(result.stdout)]
+    assert dict(zip(test_suggestions.SUGGESTIONS, found, strict=True)) == test_suggestions.SUGGESTIONS
+    first = psql("-tA", "-c", f"select name from suggest_skills('g', '{ALICE}', 'teach', 1)", database=database)
+    assert first.stdout == "Guitar\n"
+
+
+@pytest.mark.parametrize("defaults", ["closed to all roles", "open to all roles"])
+def test_only_the_secret_key_may_ask_for_suggestions(database, defaults):
+    # PostgreSQL lets everyone run a new function, and Supabase projects from
+    # before 2026 also open it to each role by name
+    load_schema_with_alice_and_bob(database, "old")
+    if defaults == "open to all roles":
+        opened = psql("-c", "alter default privileges in schema public"
+                            " grant all on functions to anon, authenticated, service_role", database=database)
+        assert opened.returncode == 0, opened.stderr
+    upgraded = psql("-c", upgrade_part(), database=database)
+    assert upgraded.returncode == 0, upgraded.stderr
+    allowed = psql("-tA", "-c", "select role from unnest(array['anon', 'authenticated', 'service_role']) as role"
+                   " where has_function_privilege(role, 'suggest_skills(text, uuid, text, integer)', 'execute')",
+                   database=database)
+    assert allowed.stdout.split() == ["service_role"]
 
 
 def message(sender, receiver, content, message_id=None):

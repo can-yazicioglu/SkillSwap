@@ -2594,7 +2594,7 @@ TEACH_INPUT, LEARN_INPUT = "#teach-skill-input", "#learn-skill-input"
 TEACH_TAGS, LEARN_TAGS = "#teach-skills-container .skill-tag", "#learn-skills-container .skill-tag"
 
 
-def open_profile_setup(open_page, user, before_load=None):
+def open_profile_setup(open_page, user, before_load=None, **context_options):
     """Opens the profile setup page and waits until it has the user's profile.
 
     The script turns the buttons off before it asks for the profile, and on
@@ -2608,7 +2608,7 @@ def open_profile_setup(open_page, user, before_load=None):
         if before_load is not None:
             before_load(page)
 
-    page = open_page(user, "/profile-setup", before_load=prepare)
+    page = open_page(user, "/profile-setup", before_load=prepare, **context_options)
     wait_for(page, asked)
     expect(page.locator("#save-btn")).to_be_enabled()
     return page
@@ -2901,11 +2901,13 @@ def test_going_back_to_the_form_shows_the_saved_profile(open_page, alice):
     save_profile(alice.id, "Hi", teach_skills=["Python"], learn_skills=[])
     page = open_profile_setup(open_page, alice)
     page.fill("#bio", "Hi there")
+    page.fill(LEARN_INPUT, "Dra")
     page.fill(TEACH_INPUT, "Che")
     page.goto("/profile")
     page.go_back()
     expect(page.locator(TEACH_TAGS)).to_have_text(["Python \u00d7"])
     expect(page.locator("#bio")).to_have_value("Hi")
+    expect(page.locator(LEARN_INPUT)).to_have_value("Dra")
     expect(page.locator(TEACH_INPUT)).to_have_value("Che")
 
 
@@ -2948,31 +2950,414 @@ def test_nothing_typed_before_the_profile_has_loaded_is_lost(open_page, alice, s
     assert saved_profile(alice) == (shown, ["Python", "Chess"], ["Piano"])
 
 
-def test_profile_setup_works_with_an_older_copy_of_the_page(open_page, alice):
+def test_profile_setup_works_with_an_older_copy_of_the_page(open_page, alice, skills_of_others):
     # A browser can keep profile-setup.html from before Save became a plain
-    # button and still load the new script
-    new_page = (main.TEMPLATES_DIR / "profile-setup.html").read_text()
-    old_page = new_page.replace('<button type="button" id="save-btn"', '<button type="submit" id="save-btn"')
-    assert old_page != new_page
+    # button, and the field and its Add button one row, and still load the new
+    # script
+    old_page = (main.TEMPLATES_DIR / "profile-setup.html").read_text()
+    for new, old, count in [('<button type="button" id="save-btn"', '<button type="submit" id="save-btn"', 1),
+                            ('<div class="skill-entry">', "", 2),
+                            ('Add</button>\n          </div>', "Add</button>", 2)]:
+        assert old_page.count(new) == count
+        old_page = old_page.replace(new, old)
 
     def serve_old_page(page):
         page.route(lambda url: urlparse(url).path == "/profile-setup",
                    lambda route: route.fulfill(content_type="text/html", body=old_page))
 
     page = open_profile_setup(open_page, alice, before_load=serve_old_page)
-    page.fill(TEACH_INPUT, "Chess")
+    page.fill(TEACH_INPUT, "Rowing")
     page.press(TEACH_INPUT, "Enter")
-    expect(page.locator(TEACH_TAGS)).to_have_count(1)
+    expect(page.locator(TEACH_TAGS)).to_have_count(2)
+    page.fill(LEARN_INPUT, "gui")
+    options(page).first.click()
+    expect(page.locator(LEARN_TAGS)).to_have_text(["Guitar \u00d7"])
     # Neither Enter nor a save that is refused sends the form itself, which would reload the page
     page.fill("#bio", "x" * (main.MAX_BIO_LENGTH + 1))
     page.click("#save-btn")
     expect(page.locator("#bio-error")).to_contain_text("Yours has 1,001.")
     page.wait_for_timeout(100)
-    expect(page.locator(TEACH_TAGS)).to_have_count(1)
+    expect(page.locator(TEACH_TAGS)).to_have_count(2)
     page.fill("#bio", "")
     page.click("#save-btn")
     expect(page).to_have_url(re.compile(r"/swipe$"))
-    assert saved_profile(alice) == ("", ["Chess"], [])
+    assert saved_profile(alice) == ("", ["Chess", "Rowing"], ["Guitar"])
+
+
+@pytest.fixture
+def skills_of_others(alice, bob, carol):
+    """The lists that alice's suggestions come from, and hers"""
+    save_profile(alice.id, "", teach_skills=["Chess"], learn_skills=[])
+    save_profile(bob.id, "", teach_skills=["Guitar", "Bass Guitar"], learn_skills=["German"])
+    save_profile(carol.id, "", teach_skills=["guitar"], learn_skills=["Gym", "German", "chess"])
+
+
+SKILLS_API = "/api/skills"
+
+
+def options(page):
+    """The suggestions that are shown"""
+    return page.get_by_role("option")
+
+
+def expect_active(page, field, name):
+    """Expects the suggestion with this name, or none, to be the one that Enter picks in this field."""
+    selected = page.get_by_role("option", selected=True)
+    if name is None:
+        expect(selected).to_have_count(0)
+        assert page.get_attribute(field, "aria-activedescendant") is None
+    else:
+        expect(selected).to_contain_text(name)
+        expect(selected).to_be_in_viewport(ratio=1)
+        expect(page.locator(field)).to_have_attribute("aria-activedescendant", selected.get_attribute("id"))
+
+
+def test_a_skill_field_suggests_skills_from_the_lists_of_others(open_page, alice, skills_of_others):
+    page = open_profile_setup(open_page, alice)
+    status = page.locator("[role=status]")
+    teach = page.get_by_role("combobox", name="Skills I Can Teach")
+    learn = page.get_by_role("combobox", name="Skills I Want to Learn")
+    expect(teach).to_have_attribute("aria-expanded", "false")
+    # The browser has a list of its own, of what was typed there before
+    expect(teach).to_have_attribute("autocomplete", "off")
+    page.fill(TEACH_INPUT, "g")
+    expect(options(page)).to_have_text(
+        ["German 2 people want to learn it", "Gym 1 person wants to learn it", "Guitar", "Bass Guitar"])
+    expect(teach).to_have_attribute("aria-expanded", "true")
+    # Names in Arabic or Hebrew run from right to left
+    expect(options(page).first.locator("[dir=auto]")).to_have_text("German")
+    expect(page.get_by_role("listbox", name="Suggested skills")).to_have_id(teach.get_attribute("aria-controls"))
+    expect(status).to_have_text("4 suggestions")
+
+    # The other field has its own, and only the one with the focus shows them
+    page.fill(LEARN_INPUT, "g")
+    expect(options(page)).to_have_text(
+        ["Guitar 2 people teach it", "German", "Gym", "Bass Guitar 1 person teaches it"])
+    expect(teach).to_have_attribute("aria-expanded", "false")
+    expect(learn).to_have_attribute("aria-expanded", "true")
+
+    # A click adds one, and the field is ready for the next skill
+    options(page).filter(has_text="Bass").click()
+    expect(page.locator(LEARN_TAGS)).to_have_text(["Bass Guitar \u00d7"])
+    expect(learn).to_have_value("")
+    expect(learn).to_be_focused()
+    expect(learn).to_have_attribute("aria-expanded", "false")
+    expect(options(page)).to_have_count(0)
+    expect(status).to_have_text("Bass Guitar added")
+
+    # What is in the list already needs no suggestion, in any spelling
+    page.fill(LEARN_INPUT, "guitar")
+    expect(options(page)).to_have_text(["Guitar 2 people teach it"])
+    expect(status).to_have_text("1 suggestion")
+    page.fill(TEACH_INPUT, "chess")
+    page.wait_for_timeout(400)
+    expect(options(page)).to_have_count(0)
+    expect(status).to_have_text("")
+
+
+def test_the_keyboard_goes_through_the_suggestions(open_page, alice, skills_of_others):
+    page = open_profile_setup(open_page, alice)
+    # Too low for the whole list
+    page.set_viewport_size({"width": 1280, "height": 200})
+    page.type(LEARN_INPUT, "g")
+    expect(options(page)).to_have_count(4)
+    expect_active(page, LEARN_INPUT, None)
+    for key, name in [("ArrowDown", "Guitar"), ("ArrowDown", "German"), ("ArrowUp", "Guitar"),
+                      ("ArrowUp", "Bass Guitar"), ("ArrowDown", "Guitar"), ("ArrowUp", "Bass Guitar"),
+                      ("ArrowUp", "Gym")]:
+        page.press(LEARN_INPUT, key)
+        expect_active(page, LEARN_INPUT, name)
+    page.press(LEARN_INPUT, "Enter")
+    expect(page.locator(LEARN_TAGS)).to_have_text(["Gym \u00d7"])
+    expect(page.locator(LEARN_INPUT)).to_have_value("")
+    expect(page.locator(LEARN_INPUT)).to_be_focused()
+    expect(options(page)).to_have_count(0)
+
+    # Up goes to the last one. The other arrow keys, Home, End and more letters
+    # go back to the text.
+    page.type(LEARN_INPUT, "g")
+    expect(options(page)).to_have_count(3)
+    for key in ("ArrowLeft", "ArrowRight", "Home", "End"):
+        page.press(LEARN_INPUT, "ArrowUp")
+        expect_active(page, LEARN_INPUT, "Bass Guitar")
+        page.press(LEARN_INPUT, key)
+        expect_active(page, LEARN_INPUT, None)
+    page.press(LEARN_INPUT, "ArrowDown")
+    page.type(LEARN_INPUT, "u")
+    expect_active(page, LEARN_INPUT, None)
+    expect(options(page)).to_have_count(2)
+
+    # Escape closes the list and keeps the text, and Down opens it again
+    page.press(LEARN_INPUT, "Escape")
+    expect(options(page)).to_have_count(0)
+    expect(page.locator(LEARN_INPUT)).to_have_value("gu")
+    page.press(LEARN_INPUT, "ArrowDown")
+    expect(options(page)).to_have_count(2)
+    expect_active(page, LEARN_INPUT, None)
+
+    # Enter adds what has been typed unless the user went to a suggestion
+    page.press(LEARN_INPUT, "Enter")
+    expect(page.locator(LEARN_TAGS)).to_have_text(["Gym \u00d7", "gu \u00d7"])
+    expect(options(page)).to_have_count(0)
+
+
+def test_keys_that_mean_something_else_leave_the_suggestions_alone(open_page, alice, skills_of_others):
+    page = open_profile_setup(open_page, alice)
+    page.type(LEARN_INPUT, "g")
+    expect(options(page)).to_have_count(4)
+    # Shift selects text, and an input method uses the arrow keys and Enter itself
+    for key in ("Shift+ArrowDown", "Shift+ArrowUp", "Control+ArrowDown", "Alt+ArrowDown"):
+        page.press(LEARN_INPUT, key)
+        expect_active(page, LEARN_INPUT, None)
+    for details in ({"key": "ArrowDown", "isComposing": True}, {"key": "ArrowDown", "keyCode": 229}):
+        page.dispatch_event(LEARN_INPUT, "keydown", details)
+        expect_active(page, LEARN_INPUT, None)
+    page.press(LEARN_INPUT, "ArrowDown")
+    page.dispatch_event(LEARN_INPUT, "keydown", {"key": "Enter", "isComposing": True})
+    expect_active(page, LEARN_INPUT, "Guitar")
+    expect(page.locator(LEARN_TAGS)).to_have_count(0)
+
+
+def test_the_server_is_asked_once_the_typing_pauses(open_page, alice, skills_of_others):
+    page = open_profile_setup(open_page, alice, before_load=stop_clock)
+    held = hold(page, "GET", SKILLS_API)
+    failed = []
+    page.on("requestfailed", lambda request: failed.append(request.url))
+    for letter in " gui":
+        page.press(TEACH_INPUT, letter)
+        page.clock.run_for(199)
+    page.wait_for_timeout(100)
+    assert held == []
+    page.clock.run_for(1)
+    wait_for(page, held)
+    assert held[0].request.url.endswith(f"{SKILLS_API}?search=gui&kind=teach")
+
+    # More letters call that request off, and an empty field or one with only
+    # spaces asks for nothing
+    page.press(TEACH_INPUT, "t")
+    expect(page.locator(TEACH_INPUT)).to_have_value(" guit")
+    page.clock.run_for(200)
+    wait_for(page, held, 2)
+    assert failed == [held[0].request.url]
+    held[1].fallback()
+    expect(options(page)).to_have_text(["Guitar", "Bass Guitar"])
+    for text in ("  ", ""):
+        page.fill(TEACH_INPUT, text)
+        expect(options(page)).to_have_count(0)
+        page.press(TEACH_INPUT, "ArrowDown")
+        page.clock.run_for(1000)
+    page.wait_for_timeout(100)
+    assert len(held) == 2
+
+
+@pytest.mark.parametrize("how", ["keyboard", "mouse"])
+def test_the_list_does_not_change_while_the_user_picks_from_it(open_page, alice, skills_of_others, how):
+    page = open_profile_setup(open_page, alice)
+    page.type(LEARN_INPUT, "g")
+    expect(options(page)).to_have_count(4)
+    held = hold(page, "GET", SKILLS_API)
+    page.type(LEARN_INPUT, "y")
+    wait_for(page, held)
+    # The list still has the skills for "g". Those for "gy" are on their way.
+    if how == "keyboard":
+        page.press(LEARN_INPUT, "ArrowDown")
+    else:
+        options(page).first.hover()
+        page.mouse.down()
+    held[0].fallback()
+    page.wait_for_timeout(300)
+    expect(options(page)).to_have_count(4)
+    if how == "keyboard":
+        page.press(LEARN_INPUT, "Enter")
+    else:
+        page.mouse.up()
+    expect(page.locator(LEARN_TAGS)).to_have_text(["Guitar \u00d7"])
+
+
+@pytest.mark.parametrize("pointer, pause, held, step", [
+    ("mouse", 100, 0, 0), ("mouse", 600, 600, 0), ("finger", 100, 0, 0), ("finger", 400, 0, 0), ("finger", 100, 0, 40),
+], ids=["fast clicks", "slow clicks", "fast taps", "slow taps", "taps side by side"])
+def test_a_double_click_on_a_suggestion_presses_nothing_under_the_list(open_page, alice, skills_of_others, pointer,
+                                                                       pause, held, step):
+    # With a skill in the list already, another one does not move the button
+    save_profile(alice.id, "", teach_skills=[], learn_skills=["Go"])
+    page = open_profile_setup(open_page, alice, has_touch=True)
+    button = page.locator("#save-btn").bounding_box()
+    x, y = button["x"] + button["width"] / 2, button["y"] + button["height"] / 2
+    page.type(LEARN_INPUT, "g")
+    expect(options(page)).to_have_count(4)
+    assert page.evaluate("place => document.elementFromPoint(...place).closest('[role=option]') !== null", [x, y])
+    # The third one too
+    page.mouse.move(x, y)
+    for count in (1, 2, 3):
+        if pointer == "mouse":
+            page.mouse.down(click_count=count)
+            page.wait_for_timeout(held)
+            page.mouse.up(click_count=count)
+        else:
+            page.touchscreen.tap(x + (count - 1) * step, y)
+        page.wait_for_timeout(pause)
+    expect(page.locator(LEARN_TAGS)).to_have_count(2)
+    expect(page.locator(LEARN_INPUT)).to_be_focused()
+    page.wait_for_timeout(600)
+    expect(page.locator("#save-btn")).to_have_text("Save and Start Swiping")
+    assert len(saved_profile(alice)[2]) == 1
+
+    # The button works after that
+    page.mouse.click(x, y)
+    expect(page).to_have_url(re.compile(r"/swipe$"))
+    assert len(saved_profile(alice)[2]) == 2
+
+
+@pytest.mark.parametrize("picked_with, saved_with", [("mouse", "mouse"), ("mouse", "key"), ("key", "key")])
+def test_a_suggestion_can_be_saved_right_after_a_pick(open_page, alice, skills_of_others, picked_with, saved_with):
+    page = open_profile_setup(open_page, alice)
+    page.fill("#bio", "Hello")
+    page.type(TEACH_INPUT, "gu")
+    expect(options(page)).to_have_count(2)
+    place = options(page).first.bounding_box()
+    if picked_with == "mouse":
+        options(page).first.click(position={"x": 5, "y": 5})
+    else:
+        page.press(TEACH_INPUT, "ArrowDown")
+        page.press(TEACH_INPUT, "Enter")
+    if saved_with == "mouse":
+        # A double click somewhere else selects a word as always
+        page.dblclick("#bio", position={"x": 30, "y": 20})
+        assert page.evaluate("getSelection().toString()") == "Hello"
+        page.click("#save-btn")
+    elif picked_with == "mouse":
+        # The click of a key can have any place
+        page.dispatch_event("#save-btn", "click", {"detail": 0, "clientX": place["x"] + 5, "clientY": place["y"] + 5})
+    else:
+        page.press("#save-btn", "Enter")
+    expect(page).to_have_url(re.compile(r"/swipe$"))
+    assert saved_profile(alice) == ("Hello", ["Chess", "Guitar"], [])
+
+
+def test_escape_calls_off_suggestions_that_are_on_their_way(open_page, alice, skills_of_others):
+    page = open_profile_setup(open_page, alice)
+    held = hold(page, "GET", SKILLS_API)
+    page.type(LEARN_INPUT, "g")
+    wait_for(page, held)
+    page.press(LEARN_INPUT, "Escape")
+    held[0].fallback()
+    page.wait_for_timeout(300)
+    expect(options(page)).to_have_count(0)
+
+    # Down asks for them again, once however long the key is held down
+    for _ in range(5):
+        page.keyboard.down("ArrowDown")
+    wait_for(page, held, 2)
+    page.wait_for_timeout(300)
+    assert len(held) == 2
+    held[1].fallback()
+    expect(options(page)).to_have_count(4)
+
+
+def test_the_browser_keeps_its_own_list_off_when_the_user_comes_back(open_page, alice):
+    # It gets to keep the text of the fields only while the page goes away
+    page = open_profile_setup(open_page, alice)
+    page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))")
+    for field in (TEACH_INPUT, LEARN_INPUT):
+        expect(page.locator(field)).not_to_have_attribute("autocomplete", "off")
+    come_back(page)
+    for field in (TEACH_INPUT, LEARN_INPUT):
+        expect(page.locator(field)).to_have_attribute("autocomplete", "off")
+
+
+def test_leaving_the_field_closes_the_suggestions(open_page, alice, skills_of_others):
+    page = open_profile_setup(open_page, alice)
+    page.type(LEARN_INPUT, "g")
+    expect(options(page)).to_have_count(4)
+    page.focus("#bio")
+    expect(options(page)).to_have_count(0)
+    expect(page.locator("[role=status]")).to_have_text("")
+
+    # Suggestions that come after that are not shown either
+    held = hold(page, "GET", SKILLS_API)
+    page.fill(LEARN_INPUT, "gu")
+    wait_for(page, held)
+    page.focus("#bio")
+    held[0].fallback()
+    page.wait_for_timeout(300)
+    expect(options(page)).to_have_count(0)
+
+
+def test_enter_adds_what_is_typed_after_a_suggestion_was_active(open_page, alice, skills_of_others):
+    page = open_profile_setup(open_page, alice)
+    page.type(LEARN_INPUT, "g")
+    expect(options(page)).to_have_count(4)
+    page.press(LEARN_INPUT, "ArrowDown")
+    expect_active(page, LEARN_INPUT, "Guitar")
+    # The suggestions for the new text are still on their way
+    held = hold(page, "GET", SKILLS_API)
+    page.type(LEARN_INPUT, "o")
+    wait_for(page, held)
+    expect_active(page, LEARN_INPUT, None)
+    page.press(LEARN_INPUT, "Enter")
+    expect(page.locator(LEARN_TAGS)).to_have_text(["go \u00d7"])
+
+
+@pytest.mark.parametrize("response", [
+    {"status": 500, "content_type": "text/plain", "body": "Internal Server Error"},
+    {"status": 404, "json": {"detail": "Not Found"}},
+    None,
+], ids=["server error", "older server", "no connection"])
+def test_a_skill_field_works_without_suggestions(open_page, alice, skills_of_others, response):
+    page = open_profile_setup(open_page, alice)
+    page.type(LEARN_INPUT, "g")
+    expect(options(page)).to_have_count(4)
+    messages = []
+    page.on("console", lambda message: messages.append(message.text) if "API Error" in message.text else None)
+    page.route(lambda url: urlparse(url).path == SKILLS_API,
+               lambda route: route.fulfill(**response) if response else route.abort())
+    page.type(LEARN_INPUT, "u")
+    # The skills for "g" would not fit any more
+    expect(options(page)).to_have_count(0)
+    page.press(LEARN_INPUT, "Enter")
+    expect(page.locator(LEARN_TAGS)).to_have_text(["gu \u00d7"])
+    assert error_alerts(page) == messages == []
+
+
+def test_suggestions_without_a_session_do_not_lead_to_the_login_page(open_page, alice, skills_of_others):
+    # The page would lose what has been typed. Saving it leads there.
+    page = open_profile_setup(open_page, alice)
+    loads = []
+    page.on("framenavigated", lambda frame: loads.append(urlparse(frame.url).path))
+    page.evaluate("localStorage.removeItem('skillswap-test-token')")
+    page.type(LEARN_INPUT, "g")
+    page.wait_for_timeout(500)
+    assert loads == []
+    page.click("#save-btn")
+    expect(page).to_have_url(re.compile(r"/login$"))
+
+
+def test_six_suggestions_are_shown_without_the_skills_in_the_list(open_page, alice, bob):
+    names = [f"Skill {number}" for number in range(10)]
+    save_profile(bob.id, "", teach_skills=names, learn_skills=[])
+    save_profile(alice.id, "", teach_skills=[], learn_skills=["SKILL 0", "skill  2"])
+    page = open_profile_setup(open_page, alice)
+    page.type(LEARN_INPUT, "skill")
+    expect(options(page)).to_have_text([f"Skill {number} 1 person teaches it" for number in (1, 3, 4, 5, 6, 7)])
+
+
+def test_a_suggestion_waits_in_the_field_until_the_profile_has_loaded(open_page, alice, skills_of_others):
+    requests = []
+    page = open_page(alice, "/profile-setup",
+                     before_load=lambda page: requests.append(hold(page, "GET", "/api/profile")))
+    held, = requests
+    wait_for(page, held)
+    page.type(TEACH_INPUT, "chess")
+    # Nobody knows yet that it is in the list already
+    options(page).click()
+    expect(page.locator(TEACH_INPUT)).to_have_value("chess")
+    expect(options(page)).to_have_count(0)
+    held[0].fallback()
+    expect(page.locator(TEACH_TAGS)).to_have_text(["Chess \u00d7"])
+    page.press(TEACH_INPUT, "Enter")
+    expect(page.locator("[role=status]")).to_have_text("Chess is already in this list")
+    expect(page.locator(TEACH_TAGS)).to_have_count(1)
 
 
 LOAD_NOTICE = ".load-notice"
@@ -3307,6 +3692,7 @@ def test_long_words_wrap_on_profiles_and_cards(fake, open_page, alice, size):
     save_profile(other.id, f"My site: {LONG_WORD}", teach_skills=[skill, "Go"], learn_skills=["Guitar"])
     save_profile(alice.id, "Hi", teach_skills=["Guitar"], learn_skills=[skill])
     like(fake, other, alice)
+    save_profile(fake.add_user("bob@example.com").id, "", teach_skills=[skill], learn_skills=[])
 
     for path, ready, selectors in [
             ("/profile", "#bio", ["#username", "#email", "#bio", ".skill-tag"]),
@@ -3315,6 +3701,10 @@ def test_long_words_wrap_on_profiles_and_cards(fake, open_page, alice, size):
         page.set_viewport_size(size)
         expect(page.locator(ready).first).not_to_be_empty()
         assert overflowing(page, *selectors) == [], path
+
+    page.type(LEARN_INPUT, "sss")
+    expect(options(page)).to_have_text(f"{skill} 1 person teaches it")
+    assert overflowing(page, ".skill-suggestions", ".skill-suggestion", ".skill-suggestion > *") == []
 
     page = open_page(alice, "/swipe")
     page.set_viewport_size(size)

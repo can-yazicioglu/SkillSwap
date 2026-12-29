@@ -1,5 +1,6 @@
 import { api } from './app.js';
 import { inTime, loadOrRetry } from './load.js';
+import { suggestSkills } from './skill-suggestions.js';
 
 // The most characters a bio can have and the most skills a list can have.
 // The server refuses more too.
@@ -73,9 +74,19 @@ function createSkillList(type) {
     return name ? skills.find((listed) => matchName(listed) === name) : undefined;
   }
 
+  const suggestions = suggestSkills(input, type, {
+    isListed: (skill) => findListed(skill) !== undefined,
+    pick: (skill) => {
+      input.value = skill;
+      addTypedNow();
+    },
+    status: skillStatus
+  });
+
   // Moves the skill in the field to the list. Returns false, and leaves the
   // skill in the field, when the list has no room for it.
   function addTyped() {
+    suggestions.close();
     const skill = input.value.trim();
     if (skill && !findListed(skill)) {
       if (skills.length >= MAX_SKILLS) {
@@ -101,14 +112,20 @@ function createSkillList(type) {
     input.focus();
   }
 
+  // Until the profile has loaded, the skill stays in the field
+  function addTypedNow() {
+    if (!addButton.disabled) handleAdd();
+  }
+
   addButton.addEventListener('click', handleAdd);
   input.addEventListener('keydown', (event) => {
-    // An input method, as for Japanese, uses Enter to end a word. Safari sends
-    // that Enter after the word has ended, with the key code 229.
-    if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+    // An input method, as for Japanese, uses Enter to end a word and the arrow
+    // keys to choose one. Safari sends that Enter after the word has ended,
+    // with the key code 229.
+    if (event.isComposing || event.keyCode === 229) return;
+    if (suggestions.handleKey(event) || event.key !== 'Enter') return;
     event.preventDefault();
-    // Until the profile has loaded, the skill stays in the field
-    if (!addButton.disabled) handleAdd();
+    addTypedNow();
   });
 
   return { addButton, addTyped, show, get skills() { return skills; } };

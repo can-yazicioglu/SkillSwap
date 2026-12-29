@@ -28,6 +28,8 @@ supabase = create_client(
 UNIQUE_VIOLATION = "23505"
 FOREIGN_KEY_VIOLATION = "23503"
 UNDEFINED_COLUMN = "42703"
+# PostgREST's own code for a database function that it does not know
+UNKNOWN_FUNCTION = "PGRST202"
 
 # Saving a profile takes several requests, and the API routes run in a thread
 # pool. Two saves of one profile at once could leave the bio of one with the
@@ -203,6 +205,33 @@ def find_or_add_skills(names: set) -> dict:
         ids.update((skill["name"], skill["id"]) for skill in added)
         ids.update(find_skills(missing - ids.keys()))
     return ids
+
+
+# The profile setup page shows fewer, since it leaves out the skills that are in
+# the list already
+MAX_SUGGESTIONS = 20
+
+
+def suggest_skills(user_id: str, typed: str, kind: str) -> list:
+    """Returns the skills in other people's lists that fit what the user has typed, the best fit first.
+
+    Each has its name and the number of people who teach it and who want to
+    learn it. The kind is the list that the skill is for, teach or learn. The
+    suggest_skills function in schema.sql finds them. A database set up with
+    an older schema.sql does not have it until the upgrade in the README is
+    run, and until then there are no suggestions.
+    """
+    try:
+        return supabase.rpc("suggest_skills", {
+            "typed": typed,
+            "viewer": user_id,
+            "kind": kind,
+            "most": MAX_SUGGESTIONS
+        }).execute().data
+    except APIError as error:
+        if error.code != UNKNOWN_FUNCTION:
+            raise
+        return []
 
 
 # Supabase answers a request with at most its max rows setting, 1,000 by default.

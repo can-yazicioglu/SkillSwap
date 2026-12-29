@@ -367,6 +367,63 @@ comment on column skills.match_name is 'The name in small letters with single sp
 create index if not exists skills_match_name_idx on skills using hash (match_name);
 
 -- ------------------------------------------------------------
+-- Skill suggestions
+-- The profile setup page suggests skills while someone types
+-- one. They come from the lists of other people, each with the
+-- number of people who teach it and who want to learn it. All
+-- spellings of a skill count as one, which is shown the way
+-- most lists have it. kind is the list that the skill is for,
+-- 'teach' or 'learn'. The same part of this file as above adds
+-- this to a project made with an older version of it.
+-- ------------------------------------------------------------
+create or replace function public.suggest_skills(typed text, viewer uuid, kind text, most integer)
+returns table (name text, teachers bigint, learners bigint)
+language sql
+stable
+set search_path = public
+as $$
+    with wanted as (
+        -- In the form of skills.match_name
+        select lower(btrim(regexp_replace(typed, '\s+', ' ', 'g'))) as text
+    ),
+    found as (
+        select skills.match_name,
+               -- The spelling in most lists, and the oldest of equally common ones
+               mode() within group (order by skills.id) as skill_id,
+               count(distinct user_skills.user_id) filter (where user_skills.type = 'teach') as teachers,
+               count(distinct user_skills.user_id) filter (where user_skills.type = 'learn') as learners
+        from wanted
+        -- A word of the skill starts with the text. Three characters or more
+        -- can also be inside a word, such as "script" in "JavaScript".
+        join skills on strpos(' ' || skills.match_name, ' ' || wanted.text) > 0
+                    or (char_length(wanted.text) > 2 and strpos(skills.match_name, wanted.text) > 0)
+        join user_skills on user_skills.skill_id = skills.id
+        where wanted.text <> ''
+          and user_skills.user_id <> viewer
+          -- Older versions of the API saved longer names, which it now refuses
+          and char_length(btrim(skills.name)) <= 100
+        group by skills.match_name
+    )
+    select btrim(regexp_replace(skills.name, '\s+', ' ', 'g')), found.teachers, found.learners
+    from found
+    cross join wanted
+    join skills on skills.id = found.skill_id
+    order by found.match_name = wanted.text desc,
+             starts_with(found.match_name, wanted.text) desc,
+             strpos(found.match_name, ' ' || wanted.text) > 0 desc,
+             -- What more people would be a match for comes first
+             case kind when 'teach' then found.learners else found.teachers end desc,
+             found.teachers + found.learners desc,
+             found.match_name
+    limit most;
+$$;
+
+-- PostgreSQL lets everyone run a new function, and the Data API offers it to
+-- the publishable key. Only the API may ask for suggestions.
+revoke execute on function public.suggest_skills(text, uuid, text, integer) from public, anon, authenticated;
+grant execute on function public.suggest_skills(text, uuid, text, integer) to service_role;
+
+-- ------------------------------------------------------------
 -- Let the API reach the tables
 -- The API reads and writes them with the secret key, whose role
 -- is service_role. Supabase used to open every new table to that

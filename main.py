@@ -21,7 +21,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from supabase import AuthRetryableError
 
 from backend.database import supabase, get_profile, save_profile, get_next_swipe, record_swipe, get_matches, get_messages, save_message
-from backend.database import report_user, unmatch
+from backend.database import report_user, suggest_skills, unmatch
 from backend.database import AlreadyReportedError, AlreadySwipedError, NoProfileError, NotFoundError
 from backend.database import OwnProfileError
 
@@ -317,6 +317,13 @@ def api_save_profile(data: ProfileUpdate, user = Depends(get_current_user)):
     except NoProfileError:
         raise HTTPException(status_code=404, detail="Profile not found") from None
     return { "success": True }
+
+
+@app.get("/api/skills")
+def api_suggest_skills(search: Annotated[Text, Query(max_length=MAX_SKILL_LENGTH)], kind: Literal["teach", "learn"],
+                       user = Depends(get_current_user)):
+    """Suggests skills for the text that someone is typing into the field of their teach or learn list."""
+    return suggest_skills(user.user.id, search, kind)
 
 
 @app.get("/api/swipe")

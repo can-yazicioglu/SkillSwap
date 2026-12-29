@@ -9,10 +9,10 @@ backend/database.py makes: filters (eq, neq, comparisons, in, is.null, not
 and the or/and logic trees), select lists with many-to-one embedding and with
 inner joins of the rows that refer to a row, order, limit, offset, the max rows
 setting, single-row responses, inserts of one or many rows, which can skip rows
-that are there already, updates and deletes.
-The tables, defaults, generated columns, constraints and the triggers on
-swipes, reports and messages mirror schema.sql, and the errors use the codes
-and HTTP statuses that PostgREST returns.
+that are there already, updates, deletes and calls of functions.
+The tables, defaults, generated columns, constraints, functions and the
+triggers on swipes, reports and messages mirror schema.sql, and the errors use
+the codes and HTTP statuses that PostgREST returns.
 Like Supabase's gateway, it fails a request whose URL and headers hold more
 than 16 KB with a 520 error.
 The app's API routes run in a thread pool, so requests can arrive at the same
@@ -30,6 +30,7 @@ import json
 import re
 import threading
 import uuid
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -138,6 +139,10 @@ SCHEMA = {
         different=(("reporter_id", "reported_id"),),
     ),
 }
+
+
+# The functions of schema.sql that the app calls, with their parameters
+FUNCTIONS = {"suggest_skills": {"typed", "viewer", "kind", "most"}}
 
 
 class UnsupportedRequest(Exception):
@@ -268,6 +273,9 @@ class FakeSupabase(httpx.BaseTransport):
         try:
             if request.url.path == "/auth/v1/user" and request.method == "GET":
                 return self._get_user(request)
+            if request.url.path.startswith("/rest/v1/rpc/") and request.method == "POST":
+                self._check_service_key(request)
+                return self._call(request.url.path[len("/rest/v1/rpc/"):], json.loads(request.content))
             if request.url.path.startswith("/rest/v1/"):
                 self._check_service_key(request)
                 return self._rest(request, request.url.path[len("/rest/v1/"):])
@@ -375,7 +383,42 @@ class FakeSupabase(httpx.BaseTransport):
             return httpx.Response(204 if request.method != "POST" else 201)
         return httpx.Response(status, json=rows)
 
+    # ----- functions ----------------------------------------------------
+
+    def _call(self, function: str, arguments: dict) -> httpx.Response:
+        if FUNCTIONS.get(function) != set(arguments):
+            raise PostgrestError(404, "PGRST202", f"Could not find the function public.{function}"
+                                 f"({', '.join(sorted(arguments))}) in the schema cache")
+        return httpx.Response(200, json=getattr(self, f"_{function}")(**arguments))
+
+    def _suggest_skills(self, typed: str, viewer: str, kind: str, most: int) -> list[dict]:
+        # Mirrors suggest_skills() in schema.sql. The schema tests expect the
+        # same from that function as test_suggestions.py does from this one.
+        text = match_name(typed)
+        links_by_name = {}
+        for link in self.tables["user_skills"]:
+            skill = self._linked_row("skills", link["skill_id"])
+            if not text or skill is None or link["user_id"] in (None, viewer) or len(skill["name"].strip(" ")) > 100:
+                continue
+            name = skill["match_name"]
+            if f" {text}" in f" {name}" or (len(text) > 2 and text in name):
+                links_by_name.setdefault(name, []).append(link)
+        found = []
+        for name, links in links_by_name.items():
+            lists = Counter(link["skill_id"] for link in links)
+            spelling = min(lists, key=lambda skill_id: (-lists[skill_id], skill_id))
+            teachers = len({link["user_id"] for link in links if link["type"] == "teach"})
+            learners = len({link["user_id"] for link in links if link["type"] == "learn"})
+            place = (name != text, not name.startswith(text), f" {text}" not in name,
+                     -(learners if kind == "teach" else teachers), -(teachers + learners), name)
+            found.append((place, {"name": with_single_spaces(self._linked_row("skills", spelling)["name"]),
+                                  "teachers": teachers, "learners": learners}))
+        return [suggestion for _, suggestion in sorted(found, key=lambda item: item[0])[:most]]
+
     # ----- reading ------------------------------------------------------
+
+    def _linked_row(self, relation: str, row_id) -> dict | None:
+        return next((row for row in self.tables[relation] if row["id"] == row_id), None)
 
     def _parse_filter(self, table_name: str, name: str, expression: str):
         if name in ("or", "and"):
@@ -490,7 +533,7 @@ class FakeSupabase(httpx.BaseTransport):
                     raise PostgrestError(400, "PGRST200", f"Could not find a relationship between "
                                          f"'{table_name}' and '{relation}' in the schema cache")
                 for output, row in zip(result, rows):
-                    target = next((other for other in self.tables[relation] if other["id"] == row[link]), None)
+                    target = self._linked_row(relation, row[link])
                     output[relation] = None if target is None else self._project(relation, [target], columns)[0]
             else:
                 self._require_column(table_name, item)

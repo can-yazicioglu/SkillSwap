@@ -30,7 +30,7 @@
 
     <div class="card">
 
-      <form>
+      <form class="flex-column gap-md">
 
         <div class="form-group">
           <label for="bio">Bio</label>
@@ -39,17 +39,21 @@
           <span class="form-error" id="bio-error"></span>
         </div>
 
-        <div>
+        <div class="form-group">
           <label for="teach-skill-input">Skills I Can Teach</label>
-          <input type="text" id="teach-skill-input" class="form-input" placeholder="e.g., Guitar" maxlength="100">
-          <button type="button" id="add-teach-btn" class="btn btn-secondary btn-sm" aria-label="Add a skill I can teach">Add</button>
+          <div class="skill-entry">
+            <input type="text" id="teach-skill-input" class="form-input" placeholder="e.g., Guitar" maxlength="100">
+            <button type="button" id="add-teach-btn" class="btn btn-secondary btn-sm" aria-label="Add a skill I can teach">Add</button>
+          </div>
           <div id="teach-skills-container" class="skill-tags-container"></div>
         </div>
 
-        <div>
+        <div class="form-group">
           <label for="learn-skill-input">Skills I Want to Learn</label>
-          <input type="text" id="learn-skill-input" class="form-input" placeholder="e.g., Photography" maxlength="100">
-          <button type="button" id="add-learn-btn" class="btn btn-secondary btn-sm" aria-label="Add a skill I want to learn">Add</button>
+          <div class="skill-entry">
+            <input type="text" id="learn-skill-input" class="form-input" placeholder="e.g., Photography" maxlength="100">
+            <button type="button" id="add-learn-btn" class="btn btn-secondary btn-sm" aria-label="Add a skill I want to learn">Add</button>
+          </div>
           <div id="learn-skills-container" class="skill-tags-container"></div>
         </div>
 

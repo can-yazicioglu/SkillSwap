@@ -66,14 +66,16 @@ async function currentSession(signal) {
   return session;
 }
 
-// signal, if given, can cancel the request, as with fetch.
-async function api(endpoint, method = "GET", body = null, { signal } = {}) {
+// signal, if given, can cancel the request, as with fetch. quiet is for a
+// request that the page can do without. When it fails, the page stays, even
+// without a session, and the console says nothing.
+async function api(endpoint, method = "GET", body = null, { signal, quiet = false } = {}) {
   const session = await currentSession(signal);
 
   // Throw instead of returning nothing, so a caller cannot mistake this for a success.
   // The status is the one the server gives a request without a session.
   if (!session) {
-    window.location.href = '/login';
+    if (!quiet) window.location.href = '/login';
     const error = new Error("Please log in again");
     error.status = 401;
     throw error;
@@ -103,7 +105,7 @@ async function api(endpoint, method = "GET", body = null, { signal } = {}) {
 
     return await response.json();
   } catch (error) {
-    console.error(`API Error [${method} ${endpoint}]:`, error);
+    if (!quiet) console.error(`API Error [${method} ${endpoint}]:`, error);
     throw error;
   }
 }
