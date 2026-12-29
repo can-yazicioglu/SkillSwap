@@ -337,6 +337,15 @@ where ((matches.user1_id = newest.first_id and matches.user2_id = newest.second_
   and (matches.last_message_id is null or matches.last_message_id < newest.id);
 
 -- ------------------------------------------------------------
+-- Find the skill lists of a person and the people with a skill
+-- Each swipe card needs both. Without these indexes PostgreSQL
+-- reads the whole table for them. The same part of this file as
+-- above adds them to a project made with an older version of it.
+-- ------------------------------------------------------------
+create index if not exists user_skills_user_id_idx on user_skills (user_id);
+create index if not exists user_skills_skill_id_type_idx on user_skills (skill_id, type);
+
+-- ------------------------------------------------------------
 -- Let the API reach the tables
 -- The API reads and writes them with the secret key, whose role
 -- is service_role. Supabase used to open every new table to that

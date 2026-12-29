@@ -400,6 +400,8 @@ begin
         'running schema.sql again duplicated an index of the reports';
     assert (select count(*) from pg_indexes where schemaname = 'public' and tablename = 'messages') = 2,
         'running schema.sql again duplicated an index of the messages';
+    assert (select count(*) from pg_indexes where schemaname = 'public' and tablename = 'user_skills') = 3,
+        'the skill lists do not have the indexes on their id, their user and their skill and type once each';
     assert (select count(*) from pg_trigger
             where tgname in ('on_auth_user_created', 'on_swipe_created', 'on_report_created', 'on_match_created',
                              'on_message_created', 'on_message_deleted', 'on_messages_truncated')) = 7,
