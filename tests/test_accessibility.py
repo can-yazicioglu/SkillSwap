@@ -948,3 +948,67 @@ def test_news_is_read_once(fake, open_page, alice, bob, carol):
     expect(page.locator(".alert-success")).to_be_visible()
     expect(page.get_by_role("status")).to_have_text("Thanks for reporting bob. You will not see them in Swipe again.")
     expect(page.locator(".alert-success")).to_have_attribute("aria-hidden", "true")
+
+
+def test_nothing_moves_for_people_who_ask_for_less_motion(fake, open_page, alice, bob):
+    like(fake, bob, alice)
+    longest = """() => Math.max(...[...document.querySelectorAll("*")].flatMap((element) => {
+        const { animationDuration, transitionDuration } = getComputedStyle(element);
+        return [...animationDuration.split(","), ...transitionDuration.split(",")].map(parseFloat);
+    }))"""
+    page = open_swipe_on(open_page, alice, bob)
+    assert page.evaluate(longest) >= 0.3
+
+    page.emulate_media(reduced_motion="reduce")
+    page.click("#btn-like")
+    expect(page.locator(POPUP)).to_be_visible()
+    page.evaluate("showAlert('Something happened')")
+    assert page.evaluate(longest) < 0.001
+    # A toast leaves the page when its animation has ended
+    expect(page.locator(".alert-toast")).to_have_count(0)
+
+
+@pytest.mark.parametrize("state, framed", {
+    "login": [".card", ".btn"],
+    "swipe": [".swipe-card", "#btn-pass", "#btn-like"],
+    "swipe, match": [POPUP, "#match-chat-link", "#btn-keep-swiping"],
+    "matches, unmatch dialog": [".match-item", ".unmatch-btn", ".confirm-dialog", ".confirm-dialog .btn-danger"],
+    "matches, menu open": [".hamburger", "#logout-btn"],
+    "chat, error toast": [".alert-toast", "#send-btn", ".message-sent", ".message-received"],
+    "profile": [".skill-tag"],
+    "profile setup": [".tag-remove", "#bio"],
+}.items())
+def test_high_contrast_modes_frame_what_a_background_sets_apart(people, open_page, alice, state, framed):
+    page = STATES[state](lambda *args, **options: open_page(*args, forced_colors="active", **options), alice)
+    for selector in framed:
+        assert page.locator(selector).first.evaluate("""(element) => {
+            const { borderTopStyle, borderTopWidth, outlineStyle, outlineWidth } = getComputedStyle(element);
+            return (borderTopStyle === "solid" && parseFloat(borderTopWidth) >= 1)
+                || (outlineStyle === "solid" && parseFloat(outlineWidth) >= 1);
+        }"""), selector
+    if state == "matches, menu open":
+        expect(page.get_by_role("navigation")).to_have_css("border-bottom-width", "1px")
+
+
+def test_high_contrast_modes_show_which_skills_fit(people, open_page, alice):
+    page = open_page(alice, "/swipe", forced_colors="active")
+    shared = page.locator(".skill-tag-shared")
+    expect(shared).to_have_text(["Python", "Guitar"])
+    # Every skill has a border of one pixel there
+    for skill in shared.all():
+        expect(skill).to_have_css("outline-style", "solid")
+        expect(skill).to_have_css("outline-width", "2px")
+
+
+def test_high_contrast_modes_show_which_field_has_the_focus(open_page):
+    # The outline has no colour until such a mode gives it one
+    page = open_form(open_page, "/login")
+    email, password = page.locator("#email"), page.locator("#password")
+    no_colour = "rgba(0, 0, 0, 0)"
+    expect(password).to_have_css("outline-color", no_colour)
+    email.focus()
+    expect(email).to_have_css("outline-width", "2px")
+    expect(email).to_have_css("outline-color", no_colour)
+    page.emulate_media(forced_colors="active")
+    expect(email).not_to_have_css("outline-color", no_colour)
+    expect(password).to_have_css("outline-width", "0px")

@@ -303,13 +303,16 @@ p {
   font-size: 1rem;
   font-family: inherit;
   transition: var(--transition);
-  outline: none;
+  outline: 0 solid transparent;
   width: 100%;
 }
 
+/* High contrast modes take away the shadow and choose the colour of every
+   border. They show the outline instead, which has no colour otherwise. */
 .form-input:focus {
   border-color: var(--primary-purple);
   box-shadow: 0 0 0 1px var(--primary-purple), 0 0 0 4px rgba(123, 47, 190, 0.15);
+  outline-width: 2px;
 }
 
 .form-input::placeholder {
@@ -454,9 +457,11 @@ textarea.form-input {
   color: var(--text-learn);
 }
 
-/* A skill on the swipe card that fits one of yours */
+/* A skill on the swipe card that fits one of yours. Unlike a shadow, an
+   outline also shows in high contrast modes. */
 .skill-tag-shared {
-  box-shadow: inset 0 0 0 2px currentColor;
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
 }
 
 /* The button in a tag that takes the skill off the list */
@@ -1243,5 +1248,47 @@ textarea.form-input {
 
   .card {
     padding: 16px;
+  }
+}
+
+/* --- For high contrast modes --- */
+/* These take away backgrounds and shadows, so borders show where a button, a tag,
+   a message or a box begins and ends */
+@media (forced-colors: active) {
+  .btn,
+  .hamburger,
+  .navbar-links button,
+  .tag-remove,
+  .skill-tag,
+  .card,
+  .swipe-card,
+  .match-item,
+  .match-popup,
+  .confirm-dialog,
+  .alert-toast,
+  .message-sent,
+  .message-received {
+    border: 1px solid;
+  }
+
+  .navbar {
+    border-bottom: 1px solid;
+  }
+
+  /* chat.html sets the border of this one to none */
+  #send-btn {
+    border: 1px solid !important;
+  }
+}
+
+/* --- For people who ask their system for less motion --- */
+/* Animations end at once rather than being left out, since a toast leaves the
+   page when its animation ends */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
   }
 }
