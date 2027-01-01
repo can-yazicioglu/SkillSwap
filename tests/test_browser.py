@@ -1,87 +1,23 @@
 """End-to-end tests of the pages in Chromium, against the real app and the in-memory Supabase.
 
 The app runs in a background thread. The browser loads supabase_stub.js in
-place of supabase-js from the CDN and may not reach any other outside address.
-Install the browser once with: python -m playwright install chromium
+place of supabase-js from the CDN and may not reach any other outside address,
+see conftest.py. Install the browser once with:
+python -m playwright install chromium
 """
 import dataclasses
-import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from urllib.parse import quote, urlparse
 
 import pytest
-from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import expect
 
 import fake_supabase
 import main
 from backend.database import get_profile, save_profile
 from test_messages import MESSAGE_TIMES, SENT_ORDER
-
-STUB = (Path(__file__).resolve().parent / "supabase_stub.js").read_text()
-SUPABASE_JS = "https://esm.sh/@supabase/supabase-js@2"
-# Toasts disappear after three seconds, so the tests record every one shown
-RECORD_ALERTS = """
-window.shownAlerts = [];
-new MutationObserver((changes) => {
-  for (const change of changes) {
-    for (const node of change.addedNodes) {
-      if (node.classList && node.classList.contains("alert-toast")) {
-        window.shownAlerts.push({ className: node.className, text: node.textContent });
-      }
-    }
-  }
-}).observe(document, { childList: true, subtree: true });
-"""
-
-
-@pytest.fixture(scope="session")
-def browser():
-    with sync_playwright() as playwright:
-        try:
-            chromium = playwright.chromium.launch()
-        except PlaywrightError as error:
-            if os.environ.get("CI"):
-                raise
-            pytest.skip(f"Chromium is not installed, run: python -m playwright install chromium ({error})")
-        yield chromium
-        chromium.close()
-
-
-@pytest.fixture
-def open_page(browser, server):
-    """Returns a function that opens a page, signed in as the given user or signed out.
-
-    before_load, if given, gets the page before it loads, to add routes. Other
-    keyword arguments go to the browser context, such as its locale and time
-    zone. Any uncaught error in a page fails the test.
-    """
-    contexts = []
-    page_errors = []
-
-    def open_as(user, path, before_load=None, **context_options):
-        context = browser.new_context(base_url=server, **context_options)
-        contexts.append(context)
-        context.route(re.compile(r"^https?://(?!127\.0\.0\.1[:/])"), lambda route: route.abort())
-        context.route(SUPABASE_JS, lambda route: route.fulfill(content_type="text/javascript", body=STUB))
-        context.add_init_script(RECORD_ALERTS)
-        if user is not None:
-            context.add_init_script(f"localStorage.setItem('skillswap-test-token', {user.token!r})")
-        page = context.new_page()
-        page.on("dialog", lambda dialog: pytest.fail(f"the page opened a dialog: {dialog.message}"))
-        page.on("pageerror", lambda error: page_errors.append(f"{path}: {error}"))
-        if before_load is not None:
-            before_load(page)
-        page.goto(path)
-        return page
-
-    yield open_as
-    for context in contexts:
-        context.close()
-    assert page_errors == []
 
 
 def like(fake, user, other):
