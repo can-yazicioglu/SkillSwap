@@ -8,11 +8,14 @@ from playwright.sync_api import expect
 import main
 from backend.database import save_profile
 from test_browser import (BUBBLES, MATCH_NAMES, error_alerts, fail_swipe_requests, hold, like, matched, message,
-                          open_form, open_swipe_on, report_button, second_click, send_report, stop_clock, wait_for)
+                          open_form, open_matches, open_swipe_on, report_button, second_click, send_report, stop_clock,
+                          wait_for)
 
 PHONE = {"width": 390, "height": 844}
 # What is left of a screen of 1280 by 1024 when someone zooms in to 400 percent
 ZOOMED_IN = {"width": 320, "height": 256}
+# What a browser leaves of the screen of a phone that is held sideways
+SIDEWAYS = [{"width": 844, "height": 340}, {"width": 667, "height": 331}, {"width": 640, "height": 280}]
 
 POPUP = "#match-overlay"
 NOBODY_LEFT = "No more profiles for now"
@@ -488,6 +491,99 @@ def test_a_failure_behind_the_match_popup_is_told_once_the_popup_closes(fake, op
     page.keyboard.press("Escape")
     expect(retry).to_be_focused()
     expect(page.get_by_role("alert")).to_have_text("Something went wrong (error 500)")
+
+
+def test_the_chat_says_who_wrote_each_message(people, open_page, alice):
+    page = open_page(alice, "/chat?username=carol")
+    bubbles = page.get_by_role("log", name="Messages with carol").locator("> *")
+    expect(bubbles).to_have_text([re.compile("^carol said: Hi Alice"),
+                                  re.compile("^You said: Hello Carol, guitar on Friday")])
+    # Only for screen readers, since the side and the colour of a bubble show it
+    for label in page.get_by_text(re.compile(" said: $")).all():
+        box = label.bounding_box()
+        assert box["width"] <= 1 and box["height"] <= 1
+
+
+def test_a_long_conversation_scrolls_with_the_keyboard(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    for number in range(20):
+        message(fake, bob, alice, f"question {number}")
+        message(fake, alice, bob, f"answer {number}")
+    page = open_page(alice, "/chat?username=bob")
+    messages = page.get_by_role("log")
+    expect(page.locator(BUBBLES)).to_have_count(40)
+    # Only the list scrolls. The names for screen readers in it could make the page as long as the list.
+    page_fits = "document.documentElement.scrollHeight <= innerHeight"
+    assert page.evaluate(page_fits)
+    messages.evaluate("(list) => { list.scrollTop = 0; }")
+    assert page.evaluate(page_fits)
+
+    # Chromium stops at every list that scrolls, other browsers only at one that says so
+    expect(messages).to_have_attribute("tabindex", "0")
+    page.get_by_role("textbox", name="Message").focus()
+    page.keyboard.press("Shift+Tab")
+    expect(messages).to_be_focused()
+    page.keyboard.press("End")
+    page.wait_for_function("document.getElementById('message-list').scrollTop > 500")
+
+
+def test_the_chat_has_room_for_messages_when_zoomed_in(fake, open_page, alice, bob):
+    # A long name takes several lines above the messages
+    other = fake.add_user("long@example.com", "the-best-guitar-teacher-of-the-whole-wide-world")
+    for user in (bob, other):
+        matched(fake, alice, user)
+        message(fake, user, alice, "Hi Alice")
+        page = open_page(alice, f"/chat?username={user.username}", viewport=ZOOMED_IN)
+        bubble = page.locator(BUBBLES)
+        expect(bubble).to_have_count(1)
+        assert page.locator("#message-list").bounding_box()["height"] >= bubble.bounding_box()["height"]
+
+
+@pytest.mark.parametrize("size", SIDEWAYS, ids=lambda size: f"{size['width']} by {size['height']}")
+def test_the_message_field_is_in_view_on_a_phone_held_sideways(people, open_page, alice, size):
+    page = open_page(alice, "/chat?username=carol", viewport=size)
+    expect(page.locator(BUBBLES)).to_have_count(2)
+    expect(page.get_by_role("textbox", name="Message")).to_be_in_viewport(ratio=1)
+    expect(page.get_by_role("button", name="Send")).to_be_in_viewport(ratio=1)
+
+
+def test_a_search_says_how_many_matches_it_found(people, open_page, alice):
+    page = open_matches(open_page, alice)
+    rows = page.get_by_role("list").get_by_role("listitem")
+    expect(rows).to_have_count(2)
+    page.clock.pause_at(page.evaluate("Date.now()") / 1000 + 1)
+    status = page.get_by_role("status")
+    search = page.get_by_role("textbox", name="Search matches", exact=True)
+    for text, found, said in [("ca", 1, "1 match found"), ("a", 2, "2 matches found"), ("zz", 0, "0 matches found")]:
+        before = status.text_content()
+        search.fill("")
+        # Not with every letter, only once the typing pauses
+        for letter in text:
+            page.clock.run_for(499)
+            search.press_sequentially(letter)
+        expect(rows).to_have_count(found)
+        page.clock.run_for(499)
+        expect(status).to_have_text(before)
+        page.clock.run_for(1)
+        expect(status).to_have_text(said)
+        expect(page.get_by_text("No matches found.")).to_be_visible(visible=found == 0)
+        # There is no list with nothing in it
+        expect(page.get_by_role("list")).to_have_count(1 if found else 0)
+
+
+def test_without_matches_there_is_no_empty_list(open_page, alice):
+    held = []
+    page = open_page(alice, "/matches", before_load=lambda page: held.append(hold(page, "GET", "/api/matches")))
+    wait_for(page, held[0])
+    # Only a search can find nothing
+    none_found = page.get_by_text("No matches found.")
+    expect(none_found).to_have_count(1)
+    expect(none_found).to_be_hidden()
+    held[0][0].fallback()
+    expect(page.get_by_text("No matches for now. Swipe more!")).to_be_visible()
+    expect(page.get_by_role("list")).to_have_count(0)
+    page.get_by_role("textbox", name="Search matches").fill("carol")
+    expect(none_found).to_be_hidden()
 
 
 @pytest.mark.parametrize("kind, role, seconds", [("error", "alert", 8), ("success", "status", 3)])

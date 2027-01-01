@@ -16,8 +16,10 @@ const messageList = document.getElementById('message-list');
 const messageInput = document.getElementById('message-input');
 const sendButton = document.getElementById('send-btn');
 
-const RECEIVED_STYLE = 'align-self: flex-start; max-width: 70%; background: #f3f4f6; padding: 0.75rem; border-radius: 15px; border-bottom-left-radius: 5px;';
-const SENT_STYLE = 'align-self: flex-end; max-width: 70%; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 0.75rem; border-radius: 15px; border-bottom-right-radius: 5px;';
+// The position keeps the hidden name of the sender in the bubble. Without it, the
+// page would become as long as the whole conversation.
+const RECEIVED_STYLE = 'position: relative; align-self: flex-start; max-width: 70%; background: #f3f4f6; padding: 0.75rem; border-radius: 15px; border-bottom-left-radius: 5px;';
+const SENT_STYLE = 'position: relative; align-self: flex-end; max-width: 70%; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 0.75rem; border-radius: 15px; border-bottom-right-radius: 5px;';
 
 // While the page is shown it checks for new messages this often. After a failed
 // check it waits twice as long each time, up to MAX_RETRY_DELAY_MS.
@@ -102,6 +104,12 @@ function createMessageBubble(content, timeString, isMine) {
     messageDiv.className = isMine ? 'message-sent' : 'message-received';
     messageDiv.style.cssText = isMine ? SENT_STYLE : RECEIVED_STYLE;
 
+    // The side and the colour of a bubble show who wrote the message. This says
+    // it to screen readers.
+    const senderSpan = document.createElement('span');
+    senderSpan.className = 'visually-hidden';
+    senderSpan.textContent = isMine ? 'You said: ' : `${otherUsername} said: `;
+
     const contentDiv = document.createElement('div');
     contentDiv.textContent = content;
 
@@ -109,7 +117,7 @@ function createMessageBubble(content, timeString, isMine) {
     timeDiv.style.cssText = 'font-size: 0.7rem; opacity: 0.8; margin-top: 0.25rem;';
     timeDiv.textContent = timeString;
 
-    messageDiv.append(contentDiv, timeDiv);
+    messageDiv.append(senderSpan, contentDiv, timeDiv);
     return messageDiv;
 }
 
@@ -240,6 +248,8 @@ async function check() {
             // whole conversation on the first load
             messageList.setAttribute('role', 'log');
             messageList.setAttribute('aria-label', `Messages with ${otherUsername}`);
+            // Not every browser lets the keyboard scroll a list without this
+            messageList.tabIndex = 0;
         }
         schedule(POLL_INTERVAL_MS);
     } catch (error) {

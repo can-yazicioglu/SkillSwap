@@ -6,8 +6,13 @@ const matchContainer = document.getElementById('match-container');
 const matchCount = document.getElementById('match-count');
 const searchInput = document.getElementById('search-matches');
 
-// Tells screen readers how an unmatch went. It is on the page before it says
-// anything, since screen readers can miss a status that appears with its text.
+// How long the typing in the search has to pause before screen readers are told
+// how many matches it found
+const SEARCH_PAUSE_MS = 500;
+
+// Tells screen readers how an unmatch went and how many matches a search found.
+// It is on the page before it says anything, since screen readers can miss a
+// status that appears with its text.
 const matchStatus = document.createElement('p');
 matchStatus.className = 'visually-hidden';
 matchStatus.setAttribute('role', 'status');
@@ -26,7 +31,15 @@ sentLabel.hidden = true;
 sentLabel.textContent = ', sent';
 matchContainer.after(sentLabel);
 
-// Shows the rows whose username has the search text in it, and how many there are
+// Takes the place of the rows when a search finds none
+const noneFound = document.createElement('p');
+noneFound.className = 'text-white';
+noneFound.textContent = 'No matches found.';
+noneFound.hidden = true;
+matchContainer.after(noneFound);
+
+// Shows the rows whose username has the search text in it, and how many there
+// are, and returns that number
 function showMatches() {
     const searchTerm = searchInput.value.toLowerCase();
     let count = 0;
@@ -36,9 +49,24 @@ function showMatches() {
         if (shown) count += 1;
     }
     matchCount.textContent = `(${count})`;
+    noneFound.hidden = count > 0 || matchItems.length === 0;
+    // Screen readers should not come across a list with nothing in it
+    matchContainer.hidden = !noneFound.hidden;
     if (matchItems.length === 0) {
+        matchContainer.removeAttribute('role');
         matchContainer.innerHTML = '<p class="text-white">No matches for now. Swipe more!</p>';
     }
+    return count;
+}
+
+let searchPause = null;
+
+function search() {
+    const count = showMatches();
+    clearTimeout(searchPause);
+    searchPause = setTimeout(() => {
+        matchStatus.textContent = `${count} ${count === 1 ? 'match' : 'matches'} found`;
+    }, SEARCH_PAUSE_MS);
 }
 
 // Shows a toast. An error toast is an alert, which screen readers read at
@@ -140,6 +168,7 @@ function createMatchItem(match) {
     const username = match.username;
     const item = document.createElement('div');
     item.className = 'match-item';
+    item.setAttribute('role', 'listitem');
     item.dataset.name = username;
 
     const avatar = document.createElement('div');
@@ -207,6 +236,7 @@ const matches = await loadOrRetry('/matches', 'Your matches could not be loaded.
 
 if (matches) {
     matchContainer.innerHTML = '';
+    matchContainer.setAttribute('role', 'list');
     // An older server sends only the usernames, newest match first
     const list = matches.matches ?? matches.usernames.map((username) => ({ username }));
     for (const match of list) {
@@ -216,5 +246,5 @@ if (matches) {
     }
 }
 
-searchInput.addEventListener('input', showMatches);
+searchInput.addEventListener('input', search);
 showMatches();

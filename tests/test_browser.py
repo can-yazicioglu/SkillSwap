@@ -229,11 +229,11 @@ def test_chat_sends_and_shows_messages(fake, open_page, alice, bob):
     like(fake, bob, alice)
     fake.insert("messages", {"sender_id": bob.id, "receiver_id": alice.id, "content": "Hi Alice"})
     page = open_page(alice, "/chat?username=bob")
-    expect(page.locator("#message-list .message-received")).to_have_text(re.compile(r"^Hi Alice"))
+    expect(page.locator("#message-list .message-received")).to_have_text(re.compile(r"^bob said: Hi Alice"))
 
     page.fill("#message-input", "  Guitar on Friday?  ")
     page.press("#message-input", "Enter")
-    expect(page.locator("#message-list .message-sent")).to_have_text(re.compile(r"^Guitar on Friday\?"))
+    expect(page.locator("#message-list .message-sent")).to_have_text(re.compile(r"^You said: Guitar on Friday\?"))
     expect(page.locator("#message-input")).to_have_value("")
     assert [row["content"] for row in fake.rows("messages", sender_id=alice.id)] == ["Guitar on Friday?"]
 
@@ -311,7 +311,8 @@ window.fetch = function (resource, options) {
 };
 """
 BUBBLES = "#message-list :is(.message-sent, .message-received)"
-MESSAGE_TEXTS = f"{BUBBLES} > div:first-child"
+# The sender comes first in a bubble, for screen readers only, then the text and the time
+MESSAGE_TEXTS = f"{BUBBLES} > div:first-of-type"
 NOTICE = "#message-list .chat-notice"
 STATUS = "#chat-status"
 
@@ -384,7 +385,7 @@ def test_new_messages_appear_without_a_reload(fake, open_page, alice, bob):
     message(fake, alice, bob, "Yes, at six")
     page.clock.run_for(POLL)
     expect(texts).to_have_text(["Hi Alice", "Guitar on Friday?", "Yes, at six"])
-    expect(page.locator(f"{BUBBLES}.message-sent")).to_have_text([re.compile(r"^Yes, at six")])
+    expect(page.locator(f"{BUBBLES}.message-sent")).to_have_text([re.compile(r"^You said: Yes, at six")])
     assert chat_reads(page) == ["0", "0", "0"]
     assert error_alerts(page) == []
 
