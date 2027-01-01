@@ -46,6 +46,14 @@ Someone who plays guitar but wants to learn Python, and someone who codes but wa
 - After a report the two cannot match. The report counts as a pass, so the reporter never sees that person in Swipe again, and a match between them ends for both, which closes their chat. A chat that closed because the match ended keeps its Report button, so what was said there can still be reported
 - When a report cannot be sent or gets no answer within 15 seconds, the dialog says why and keeps the reason and details for another try
 
+**Accessibility**
+
+- The pages are made to work with a screen reader, with the keyboard alone and with weaker eyesight. The yardstick is level AA of the [Web Content Accessibility Guidelines 2.2](https://www.w3.org/TR/WCAG22/). The tests check a part of it on every page, which does not prove that the pages meet all of it
+- Each page has a main region and one main heading, and a page with a menu starts with a link that skips it. The menu marks the page that is open. On a phone its button tells screen readers whether the menu is open, and Escape closes it
+- After a swipe, screen readers read who is on the card now and how their skills fit yours. The match popup keeps the keyboard until it closes, and an Enter that is held down presses a button only once
+- In the chat, screen readers read who wrote each message, and on the matches page how many matches a search found. When something is missing or wrong in the login or signup form, the focus goes to the first field with an error
+- Text has a contrast of at least 4.5:1 with what is behind it, or 3:1 when it is large, and fields stand out from the page with at least 3:1. Buttons, cards and messages have borders in high contrast modes, animations end at once for people who ask their system for less motion, and at a zoom of 400 percent no page scrolls sideways
+
 **Under the hood**
 
 - A FastAPI REST API where every `/api` route is guarded by a dependency that validates the caller's Supabase JWT via `HTTPBearer`, and answers 503 rather than 401 when Supabase Auth is down, busy or out of reach
@@ -89,7 +97,7 @@ This work is a focused review of those behaviours, not a claim that the entire a
 | Database | Supabase (PostgreSQL)                      |
 | Auth     | Supabase Auth (JWT)                        |
 | Frontend | HTML, CSS, vanilla JavaScript (ES modules) |
-| Tests    | pytest, Playwright, PostgreSQL 16          |
+| Tests    | pytest, Playwright, axe-core, PostgreSQL 16 |
 
 ## Project structure
 
@@ -101,7 +109,7 @@ backend/
 frontend/
   templates/            HTML pages
   static/               JavaScript modules, styles and assets
-tests/                  API, browser and database schema tests
+tests/                  API, browser, accessibility and database schema tests
 requirements.txt        direct runtime dependencies, pinned
 requirements-dev.txt    test dependencies
 ```
@@ -177,6 +185,7 @@ python -m pytest
 - `tests/test_reports.py` covers reports through the API: what is saved, that the two users cannot match afterwards, repeated reports, reports that cannot be saved and the limits on what a report can hold
 - `tests/test_api.py` covers authentication, also while Supabase Auth is down, the pages, the 404 page, what `/config` shares, the caching and security headers on pages, files and API answers, including 304, 401, 404, 413, 422 and 500 answers, the limit on request bodies, also for a client that never sends the rest of a body, that a request waiting for Supabase holds up no other request or page, and that the Supabase client uses HTTP/1.1, against a local TLS server with a throwaway certificate from the `openssl` command
 - `tests/test_browser.py` drives the pages in Chromium: the swipe buttons, the skill fit on the swipe card, the match popup, the matches page with the last message of each conversation, unmatching and reporting, also with the keyboard and on a narrow phone screen, chat with new messages arriving, retries and hidden tabs, the signup and login forms, the profile page with the keyboard, double clicks and failed saves, the skill suggestions with the mouse and the keyboard, while someone types on and without an answer, pages that cannot load and try again, the limits on the profile page and in the chat, error messages, safe display of user content, that another site cannot show a page in a frame and long words that must wrap on a phone and a desktop screen
+- `tests/test_accessibility.py` looks at every page, also with its dialogs, toasts and errors, at the size of a phone and of a desktop screen. [axe-core](https://github.com/dequelabs/axe-core) checks the structure and the names of the buttons and fields, and a script measures the contrast of every text and field with the pixels around it, since axe-core cannot judge text on a gradient or the edge of a field. Other tests use the pages with the keyboard alone, such as skipping the menu, swiping, closing the match popup and scrolling a long conversation, and cover what the pages tell screen readers, less motion, a high contrast mode and a zoom of 400 percent. Programs find only some of the problems, so this does not replace trying a change with a screen reader
 - `tests/test_schema.py` loads `schema.sql` into PostgreSQL and checks the signup, match, report and message triggers, also with two likes, a like and a report or two messages saved or deleted at the same moment, the upgrade of a project set up with an older `schema.sql`, also when it already has messages, that an ended match stays ended, constraints, cascading deletes, row level security, that it opens every table to the secret key and none to the publishable key, that every spelling of a skill gets the same `match_name`, that PostgreSQL makes the same skill suggestions as the API tests expect, and that a database superuser can run the script twice
 
 The schema test needs `psql` and a PostgreSQL server where it may create a throwaway database. It also adds the roles `anon`, `authenticated` and `service_role`, which every Supabase database has, to the server when they are missing, and leaves them there. It is skipped unless `SKILLSWAP_TEST_POSTGRES=1` is set, with the standard `PG*` variables pointing at the server:
