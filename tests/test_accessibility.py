@@ -8,8 +8,8 @@ from playwright.sync_api import expect
 import main
 from backend.database import save_profile
 from test_browser import (BUBBLES, MATCH_NAMES, error_alerts, fail_swipe_requests, hold, like, matched, message,
-                          open_form, open_matches, open_swipe_on, report_button, second_click, send_report, stop_clock,
-                          wait_for)
+                          open_form, open_matches, open_profile_setup, open_swipe_on, report_button, second_click,
+                          send_report, stop_clock, wait_for)
 
 PHONE = {"width": 390, "height": 844}
 # What is left of a screen of 1280 by 1024 when someone zooms in to 400 percent
@@ -584,6 +584,58 @@ def test_without_matches_there_is_no_empty_list(open_page, alice):
     expect(page.get_by_role("list")).to_have_count(0)
     page.get_by_role("textbox", name="Search matches").fill("carol")
     expect(none_found).to_be_hidden()
+
+
+def test_the_button_that_removes_a_skill_is_large_enough_and_takes_one_skill(fake, open_page, alice):
+    # As wide as each other, so that the second click of a double click lands on
+    # the button of the next skill
+    save_profile(alice.id, "", teach_skills=["Salsa 1", "Salsa 2", "Salsa 3"], learn_skills=[])
+    page = open_profile_setup(open_page, alice)
+    tags = page.locator("#teach-skills-container .skill-tag")
+    button = page.get_by_role("button", name="Remove Salsa 1")
+    box = button.bounding_box()
+    assert box["width"] >= 24 and box["height"] >= 24
+    button.dblclick()
+    expect(tags).to_have_text(["Salsa 2 ×", "Salsa 3 ×"])
+    page.wait_for_timeout(550)
+    page.get_by_role("button", name="Remove Salsa 2").click()
+    expect(tags).to_have_text(["Salsa 3 ×"])
+
+
+def test_clicks_in_a_row_remove_one_skill_each_unless_they_are_double_clicks(fake, open_page, alice):
+    skills = ["Salsa 1", "Salsa 2", "Salsa 3", "Salsa 4", "Salsa 5"]
+    save_profile(alice.id, "", teach_skills=skills, learn_skills=[])
+    page = open_profile_setup(open_page, alice)
+    box = page.get_by_role("button", name="Remove Salsa 1").bounding_box()
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.evaluate("Object.defineProperty(Event.prototype, 'timeStamp', { get: () => window.clickTime })")
+    # When each click comes, which number the browser gives it in a row of quick ones, and how many skills it removes
+    for milliseconds, number, removes in [
+            (1000, 1, 1),
+            # As slow as a double click can be, and then too slow for one. Someone can
+            # have set the computer to count such clicks as a double click all the same.
+            (1499, 2, 0), (1500, 3, 1),
+            # On some phones every tap of a double tap counts as a first one
+            (3000, 1, 1), (3200, 1, 0), (5000, 1, 1)]:
+        page.evaluate("(time) => { window.clickTime = time; }", milliseconds)
+        page.mouse.down(click_count=number)
+        page.mouse.up(click_count=number)
+        skills = skills[removes:]
+        expect(page.locator("#teach-skills-container .skill-tag")).to_have_text([f"{skill} ×" for skill in skills])
+
+
+def test_an_enter_that_is_held_down_removes_one_skill(fake, open_page, alice):
+    save_profile(alice.id, "", teach_skills=["Go", "Rust", "Chess"], learn_skills=[])
+    page = open_profile_setup(open_page, alice)
+    tags = page.locator("#teach-skills-container .skill-tag")
+    page.get_by_role("button", name="Remove Go").focus()
+    for _ in range(4):
+        # Playwright sends the repeated key presses of a key that is still down
+        page.keyboard.down("Enter")
+    page.keyboard.up("Enter")
+    expect(tags).to_have_text(["Rust ×", "Chess ×"])
+    page.keyboard.press("Enter")
+    expect(tags).to_have_text(["Chess ×"])
 
 
 @pytest.mark.parametrize("kind, role, seconds", [("error", "alert", 8), ("success", "status", 3)])

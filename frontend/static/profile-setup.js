@@ -6,6 +6,9 @@ import { suggestSkills } from './skill-suggestions.js';
 // The server refuses more too.
 const MAX_BIO_LENGTH = 1000;
 const MAX_SKILLS = 50;
+// How soon a second click can follow the first one of a double click. This is what
+// Windows allows unless someone has changed it.
+const DOUBLE_CLICK_MS = 500;
 
 const card = document.querySelector('.page-container > .card');
 const bioInput = document.getElementById('bio');
@@ -33,6 +36,8 @@ function createSkillList(type) {
   const addButton = document.getElementById(`add-${type}-btn`);
   const container = document.getElementById(`${type}-skills-container`);
   let skills = [];
+  // When a click last took a skill off the list, on the clock of the events
+  let removedAt = -Infinity;
 
   function createTag(skill) {
     const tag = document.createElement('span');
@@ -45,7 +50,14 @@ function createSkillList(type) {
     button.dataset.skill = skill;
     button.textContent = '×';
     button.setAttribute('aria-label', `Remove ${skill}`);
-    button.addEventListener('click', () => remove(skill));
+    // The next skill can take the place of a removed one, where the second click
+    // of a double click would remove it as well. A key that presses the button
+    // sends a click with a detail of 0.
+    button.addEventListener('click', (event) => {
+      if (event.detail > 0 && event.timeStamp - removedAt < DOUBLE_CLICK_MS) return;
+      removedAt = event.timeStamp;
+      remove(skill);
+    });
 
     tag.append(button);
     return tag;

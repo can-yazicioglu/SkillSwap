@@ -441,6 +441,26 @@ textarea.form-input {
   box-shadow: inset 0 0 0 2px currentColor;
 }
 
+/* The button in a tag that takes the skill off the list */
+.tag-remove {
+  width: 24px;
+  height: 24px;
+  margin: -2px -8px -2px 2px;
+  border: none;
+  border-radius: var(--radius-full);
+  background: none;
+  color: inherit;
+  font-family: inherit;
+  font-size: 1.1rem;
+  line-height: 1;
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.tag-remove:hover {
+  background: rgba(0, 0, 0, 0.05);
+}
+
 /* A skill field on the profile setup page with its Add button */
 .skill-entry {
   position: relative;
