@@ -254,6 +254,13 @@ function closeMobileNavOnEscape(event) {
   if (hadFocus) document.querySelector(".hamburger").focus();
 }
 
+// A browser presses a button again and again while Enter is held down. This lets
+// it press once, so that nobody swipes on people they have not seen yet or takes
+// more than one skill off a list.
+function ignoreHeldEnter(event) {
+  if (event.key === "Enter" && event.repeat && event.target.closest("button")) event.preventDefault();
+}
+
 // Not every browser moves the focus when a link leads to another part of the
 // page, so the skip link does that here. The content takes the focus only for
 // this, since a click anywhere on it would move the focus there otherwise.
@@ -298,6 +305,8 @@ function readDatabaseTime(value) {
 // --- Auto-initialisation ---
 
 setActiveNavLink()
+
+document.addEventListener("keydown", ignoreHeldEnter)
 
 const hamburgerBtn = document.querySelector(".hamburger")
 if (hamburgerBtn) {

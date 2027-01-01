@@ -628,7 +628,15 @@ textarea.form-input {
   transform: scale(1.1);
 }
 
-/* Match popup overlay */
+.swipe-btn-pass:disabled,
+.swipe-btn-match:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  transform: none;
+}
+
+/* Until the match popup was a dialog, this element held it and covered the page.
+   A browser that still has an older copy of swipe.html shows it with these rules. */
 .match-popup-overlay {
   position: fixed;
   top: 0;
@@ -646,15 +654,39 @@ textarea.form-input {
   display: flex;
 }
 
+/* The dialog that says that a like made a match. The reset at the top of this
+   file takes away the margin that centres a dialog, so it is set again here. */
 .match-popup {
   background: var(--bg-white);
   color: var(--text-dark);
+  border: none;
   border-radius: var(--radius-md);
+  margin: auto;
   padding: 40px;
   text-align: center;
   animation: popIn 0.4s ease;
   max-width: 400px;
   width: 90%;
+}
+
+.match-popup::backdrop {
+  background: rgba(0, 0, 0, 0.6);
+}
+
+.match-popup p {
+  margin-bottom: 12px;
+}
+
+/* The focus starts on this text, which is no button and needs no ring */
+.match-popup p:focus {
+  outline: none;
+}
+
+.match-popup-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
 }
 
 @keyframes popIn {

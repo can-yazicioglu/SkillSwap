@@ -27,8 +27,8 @@
   <main class="page-container" id="main">
     <h1 class="text-white text-center">Discover</h1>
 
-    <div class="swipe-card" id="swipe-card">
-      <div class="avatar avatar-xl" id="profile-avatar"></div>
+    <div class="swipe-card" id="swipe-card" role="group" aria-labelledby="profile-name">
+      <div class="avatar avatar-xl" id="profile-avatar" aria-hidden="true"></div>
       <h2 id="profile-name">Loading...</h2>
       <p id="profile-bio"></p>
       <p class="swipe-fit" id="profile-fit" hidden></p>
@@ -51,22 +51,23 @@
     </div>
 
     <div class="swipe-actions">
-      <button id="btn-pass" class="swipe-btn-pass">❌</button>
-      <button id="btn-like" class="swipe-btn-match">✅</button>
+      <button type="button" id="btn-pass" class="swipe-btn-pass" aria-label="Pass">❌</button>
+      <button type="button" id="btn-like" class="swipe-btn-match" aria-label="Like">✅</button>
     </div>
 
-    <p style="text-align: center;">← Pass Like →</p>
+    <!-- The buttons have these words as their names -->
+    <p class="text-white text-center" aria-hidden="true">← Pass Like →</p>
   </main>
 
-  <div class="match-popup-overlay" id="match-overlay">
-    <div class="match-popup">
-      <div style="font-size: 3rem;">🎉</div>
-      <h2>It's a Match!</h2>
-      <p id="match-desc" style="margin-bottom: 12px;"></p>
+  <dialog class="match-popup" id="match-overlay" aria-labelledby="match-title">
+    <div style="font-size: 3rem;" aria-hidden="true">🎉</div>
+    <h2 id="match-title">It's a Match!</h2>
+    <p id="match-desc"></p>
+    <div class="match-popup-buttons">
       <a href="/chat" class="btn btn-primary" id="match-chat-link">Send a Message</a>
-      <button class="btn btn-outline" id="btn-keep-swiping">Keep Swiping</button>
+      <button type="button" class="btn btn-outline" id="btn-keep-swiping">Keep Swiping</button>
     </div>
-  </div>
+  </dialog>
 
   <script type="module" src="/static/app.js"></script>
   <script type="module" src="/static/swipe.js"></script>

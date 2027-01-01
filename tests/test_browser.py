@@ -1120,7 +1120,7 @@ def test_cancelling_an_unmatch_keeps_the_match(fake, open_page, alice, bob):
         # The dialog leaves the page when the page gets the answer, which it
         # acts on at once. A role locator would stop finding it a little
         # earlier, as soon as it is hidden.
-        expect(page.locator("dialog")).to_have_count(0)
+        expect(page.locator(".confirm-dialog")).to_have_count(0)
         expect(button).to_be_enabled()
         expect(button).to_be_focused()
     expect(page.locator(MATCH_NAMES)).to_have_text(["bob"])
@@ -1234,7 +1234,7 @@ def test_unmatch_from_the_chat(fake, open_page, alice, bob):
     # Escape keeps the chat as it was
     button.click()
     page.keyboard.press("Escape")
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
     expect(button).to_be_enabled()
     expect(button).to_be_focused()
     expect(page.locator("#message-input")).to_be_enabled()
@@ -1334,7 +1334,7 @@ def test_a_failed_unmatch_in_the_chat_leaves_the_focus_where_the_user_moved_it(f
     expect(page.locator("#message-input")).to_be_focused()
     page.keyboard.type(" soon")
     expect(page.locator("#message-input")).to_have_value("see you soon")
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
 
 
 def test_the_chat_can_stop_while_the_unmatch_dialog_is_open(fake, api, open_page, alice, bob):
@@ -1415,14 +1415,14 @@ def test_the_second_click_of_a_double_click_does_nothing(fake, open_page, alice,
         second_click(page, dialog.get_by_role("button", name=name, exact=True))
         expect(dialog).to_be_visible()
     dialog.get_by_role("button", name="Cancel").click()
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
 
     # The first click closed the dialog, and the second one lands on the row behind it
     for target in (unmatch_button(page, "carol"), page.get_by_role("link", name="carol"),
                    page.locator(".match-item .avatar").first):
         second_click(page, target)
     page.wait_for_timeout(300)
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
     expect(page).to_have_url(re.compile(r"/matches$"))
     assert unmatches == []
     assert len(fake.rows("matches")) == 2
@@ -1432,7 +1432,7 @@ def test_the_second_click_of_a_double_click_does_nothing(fake, open_page, alice,
     expect(chat.locator(NOTICE)).to_have_text("No messages yet. Say hello!")
     second_click(chat, unmatch_button(chat, "bob"))
     chat.evaluate("0")
-    expect(chat.locator("dialog")).to_have_count(0)
+    expect(chat.locator(".confirm-dialog")).to_have_count(0)
 
 
 def test_a_double_click_on_unmatch_ends_the_match_once_and_stays_on_the_page(fake, open_page, alice):
@@ -1714,7 +1714,7 @@ def send_report(page, username, reason, details=""):
     if details:
         dialog.get_by_label(DETAILS).fill(details)
     dialog.get_by_role("button", name="Send report").click()
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
 
 
 def saved_reports(fake):
@@ -1812,7 +1812,7 @@ def test_report_with_the_keyboard(fake, open_page, alice, bob, carol):
     page.keyboard.press("Tab")
     expect(dialog.get_by_role("button", name="Send report")).to_be_focused()
     page.keyboard.press("Enter")
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
     expect(page.locator("#profile-name")).to_have_text("carol")
     expect(report_button(page, "carol")).to_be_focused()
     assert saved_reports(fake) == [("alice", "bob", "harassment", "Rude messages")]
@@ -1829,7 +1829,7 @@ def test_cancelling_a_report_sends_nothing(fake, open_page, alice, bob):
         expect(dialog).to_be_visible()
         dialog.get_by_label("Harassment or hate").check()
         cancel()
-        expect(page.locator("dialog")).to_have_count(0)
+        expect(page.locator(".confirm-dialog")).to_have_count(0)
         expect(button).to_be_focused()
     expect(page.locator("#profile-name")).to_have_text("bob")
     assert sent == []
@@ -1873,7 +1873,7 @@ def test_a_report_that_fails_keeps_the_dialog_and_what_was_written(fake, open_pa
     # Sending again works once the server answers
     page.unroute_all()
     send.click()
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
     expect(page.locator("#swipe-card")).to_contain_text("No more profiles for now")
     assert saved_reports(fake) == [("alice", "bob", "inappropriate", "Rude bio")]
 
@@ -1898,7 +1898,7 @@ def test_report_details_over_the_limit_are_refused_in_the_dialog(fake, open_page
     # Characters count as the server counts them, so 1,000 emoji fit
     details.fill("\N{GRINNING FACE}" * 1000)
     dialog.get_by_role("button", name="Send report").click()
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
     assert saved_reports(fake) == [("alice", "bob", "other", "\N{GRINNING FACE}" * 1000)]
 
 
@@ -1916,7 +1916,7 @@ def test_a_report_on_its_way_cannot_be_cancelled_or_sent_twice(fake, open_page, 
     page.wait_for_timeout(300)
     expect(dialog).to_be_visible()
     held[0].fallback()
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
     expect(page.locator("#swipe-card")).to_contain_text("No more profiles for now")
     page.wait_for_timeout(300)
     assert len(held) == 1
@@ -1933,11 +1933,11 @@ def close_while_sending(page, dialog, held):
     expect(dialog).to_be_visible()
     # A browser lets the page refuse Escape only a few times, and then closes the dialog
     for _ in range(5):
-        if page.locator("dialog").count() == 0:
+        if page.locator(".confirm-dialog").count() == 0:
             break
         page.keyboard.press("Escape")
         page.wait_for_timeout(300)
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
 
 
 def test_a_report_that_fails_after_the_dialog_closed_says_so(fake, open_page, alice, bob, carol):
@@ -1975,7 +1975,7 @@ def test_the_second_click_of_a_double_click_never_answers_the_report_dialog(fake
     # The first click of a double click on Cancel closed the dialog, and the
     # second one lands on Like behind it
     dialog.get_by_role("button", name="Cancel").click()
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
     second_click(page, page.locator("#btn-like"))
     page.wait_for_timeout(600)
     expect(page.locator("#profile-name")).to_have_text("bob")
@@ -2013,7 +2013,7 @@ def test_the_second_click_of_a_double_click_on_the_report_dialog_sends_no_messag
         click([...document.querySelectorAll('dialog button')].find((button) => button.textContent === 'Cancel'), 1);
         click(document.getElementById('send-btn'), 2);
     }""")
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
     page.wait_for_timeout(300)
     assert fake.rows("messages") == []
     expect(page.locator("#message-input")).to_have_value("Not ready yet")
@@ -2028,7 +2028,7 @@ def test_a_quick_second_click_swipes_the_next_card(fake, open_page, alice, bob, 
     # A report dialog opened and closed before changes nothing about it
     report_button(page, "bob").click()
     report_dialog(page, "bob").get_by_role("button", name="Cancel").click()
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
     page.click(button)
     expect(page.locator("#profile-name")).to_have_text("carol")
     # Someone who swipes quickly clicks at the same place soon after the last
@@ -2069,7 +2069,7 @@ def test_a_report_that_gets_no_answer_in_time_can_be_sent_again(fake, open_page,
     send.click()
     wait_for(page, held, 2)
     held[1].fallback()
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
     expect(page.locator("#profile-name")).to_have_text("carol")
     outcome = "You have already reported bob." if arrived else "Thanks for reporting bob."
     assert success_alerts(page) == [f"{outcome} You will not see them in Swipe again."]
@@ -2250,7 +2250,7 @@ def test_a_report_still_on_its_way_after_the_dialog_closed_gives_its_answer(fake
     # The report on its way is the only one
     report_button(page, "bob").click()
     page.wait_for_timeout(300)
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
     held[0].fallback()
     expect(page.locator(STATUS)).to_have_text("Thanks for reporting bob. Your match has ended.")
     expect(page.locator(".chat-actions button")).to_have_count(0)
@@ -2273,7 +2273,7 @@ def test_a_report_dialog_opened_before_the_chat_stopped_still_works(fake, api, o
     dialog.get_by_role("button", name="Send report").click()
     expect(dialog.get_by_role("alert")).to_have_text("User not found")
     dialog.get_by_role("button", name="Cancel").click()
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".confirm-dialog")).to_have_count(0)
     # The button went when the chat stopped, so the focus goes to the back link
     expect(report_button(page, "bob")).to_have_count(0)
     expect(page.get_by_role("link", name="Back to matches")).to_be_focused()

@@ -1,16 +1,21 @@
 """Checks that people can use the pages with a screen reader, with the keyboard alone and with weaker eyesight."""
 import re
+from urllib.parse import urlparse
 
 import pytest
 from playwright.sync_api import expect
 
+import main
 from backend.database import save_profile
-from test_browser import (BUBBLES, MATCH_NAMES, like, matched, message, open_swipe_on, report_button, send_report,
-                          stop_clock)
+from test_browser import (BUBBLES, MATCH_NAMES, error_alerts, fail_swipe_requests, hold, like, matched, message,
+                          open_form, open_swipe_on, report_button, second_click, send_report, stop_clock, wait_for)
 
 PHONE = {"width": 390, "height": 844}
 # What is left of a screen of 1280 by 1024 when someone zooms in to 400 percent
 ZOOMED_IN = {"width": 320, "height": 256}
+
+POPUP = "#match-overlay"
+NOBODY_LEFT = "No more profiles for now"
 
 
 @pytest.fixture
@@ -44,6 +49,12 @@ def visit(path, shows, signed_in=True, answer=None):
         return page
 
     return open_state
+
+
+def submit(page, **fields):
+    for name, value in fields.items():
+        page.fill(f"#{name.replace('_', '-')}", value)
+    page.click("button[type=submit]")
 
 
 def show_toast(kind):
@@ -231,6 +242,28 @@ def test_logout_is_a_button(people, open_page, alice):
     expect(page).to_have_url(re.compile(r"^http://[^/]+/$"))
 
 
+def test_what_a_screen_reader_finds_on_the_swipe_page(people, open_page, alice):
+    page = SWIPE(open_page, alice)
+    # These and nothing else, in this order
+    expect(page.get_by_role("main")).to_match_aria_snapshot("""
+        - main:
+          - /children: deep-equal
+          - heading "Discover" [level=1]
+          - status
+          - group "bob":
+            - heading "bob" [level=2]
+            - paragraph: I write software.
+            - paragraph: Can teach you Python, and wants to learn Guitar from you
+            - heading "Can Teach" [level=3]
+            - text: Python Go
+            - heading "Wants to Learn" [level=3]
+            - text: Guitar Chess
+            - button "Report bob": Report
+          - button "Pass": ❌
+          - button "Like": ✅
+    """)
+
+
 def test_what_a_screen_reader_finds_on_the_profile_page(people, open_page, alice):
     page = PROFILE(open_page, alice)
     expect(page.get_by_role("main")).to_match_aria_snapshot("""
@@ -248,6 +281,215 @@ def test_what_a_screen_reader_finds_on_the_profile_page(people, open_page, alice
     """)
 
 
+@pytest.mark.parametrize("button, direction", [("Like", "like"), ("Pass", "pass")])
+def test_a_swipe_says_who_is_next(fake, open_page, alice, bob, carol, button, direction):
+    save_profile(carol.id, "", teach_skills=[], learn_skills=[])
+    page = open_swipe_on(open_page, alice, bob)
+    status = page.get_by_role("status")
+    # The page itself says who is on the first card
+    expect(page.get_by_role("group", name="bob")).to_be_visible()
+    expect(status).to_have_text("")
+    save_profile(alice.id, "", teach_skills=["Guitar"], learn_skills=["Python"])
+    save_profile(carol.id, "", teach_skills=[], learn_skills=["Guitar"])
+
+    swipe = page.get_by_role("button", name=button)
+    swipe.focus()
+    page.keyboard.press("Enter")
+    expect(status).to_have_text("Next: carol. Wants to learn Guitar from you")
+    expect(page.get_by_role("group", name="carol")).to_be_visible()
+    # Ready for the next swipe
+    expect(swipe).to_be_focused()
+
+    # The buttons are turned off when nobody is left, so the focus goes to the card, which says so
+    page.keyboard.press("Enter")
+    expect(page.get_by_role("group", name=NOBODY_LEFT)).to_be_focused()
+    expect(swipe).to_be_disabled()
+    expect(swipe).to_have_css("opacity", "0.5")
+    expect(status).to_have_text("")
+    assert [(row["swiped_id"], row["direction"]) for row in fake.rows("swipes", swiper_id=alice.id)] == [
+        (bob.id, direction), (carol.id, direction)]
+    assert error_alerts(page) == []
+
+
+def test_a_swipe_that_is_not_saved_does_not_say_who_is_next(fake, open_page, alice, bob, carol):
+    page = open_swipe_on(open_page, alice, bob)
+    fail_swipe_requests(page, "POST")
+    page.get_by_role("button", name="Like").click()
+    alert = page.get_by_role("alert")
+    expect(alert).to_have_text("Something went wrong (error 500)")
+    # Bob is on the card again, which is no news
+    expect(page.get_by_role("button", name="Report bob")).to_be_enabled()
+    page.wait_for_timeout(300)
+    expect(page.locator("[role=status]")).to_have_text("")
+    expect(alert).to_be_visible()
+
+    # Somebody else can come next all the same, such as when another tab has saved a swipe
+    page.unroute("**/api/swipe")
+    fake.insert("swipes", {"swiper_id": alice.id, "swiped_id": bob.id, "direction": "pass"})
+    page.get_by_role("button", name="Like").click()
+    expect(page.get_by_role("status")).to_have_text("Next: carol")
+
+
+@pytest.mark.parametrize("button", ["Like", "Pass"])
+def test_an_enter_that_is_held_down_swipes_once(fake, open_page, alice, bob, carol, button):
+    page = open_swipe_on(open_page, alice, bob)
+    page.get_by_role("button", name=button).focus()
+    page.keyboard.down("Enter")
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    for _ in range(4):
+        # Playwright sends the repeated key presses of a key that is still down
+        page.keyboard.down("Enter")
+        page.wait_for_timeout(200)
+    page.keyboard.up("Enter")
+    page.wait_for_timeout(500)
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    assert len(fake.rows("swipes", swiper_id=alice.id)) == 1
+    page.keyboard.press("Enter")
+    expect(page.locator("#swipe-card")).to_contain_text(NOBODY_LEFT)
+
+
+def test_the_focus_goes_to_the_card_after_a_report_of_the_last_person(fake, open_page, alice, bob):
+    page = open_swipe_on(open_page, alice, bob)
+    report_button(page, "bob").click()
+    send_report(page, "bob", "spam")
+    expect(page.get_by_role("group", name=NOBODY_LEFT)).to_be_focused()
+
+
+def old_swipe_page(page):
+    """Serves swipe.html with the match popup it had before this was a dialog, as a browser may have it in its cache"""
+    template = (main.TEMPLATES_DIR / "swipe.html").read_text()
+    start, end = template.index("<dialog"), template.index("</dialog>") + len("</dialog>")
+    old_page = template[:start] + """<div class="match-popup-overlay" id="match-overlay">
+    <div class="match-popup">
+      <div style="font-size: 3rem;">🎉</div>
+      <h2>It's a Match!</h2>
+      <p id="match-desc" style="margin-bottom: 12px;"></p>
+      <a href="/chat" class="btn btn-primary" id="match-chat-link">Send a Message</a>
+      <button class="btn btn-outline" id="btn-keep-swiping">Keep Swiping</button>
+    </div>
+  </div>""" + template[end:]
+    page.route(lambda url: urlparse(url).path == "/swipe",
+               lambda route: route.fulfill(content_type="text/html", body=old_page))
+
+
+def standard_dialogs(page):
+    """Lets a dialog open with the focus on its first link, as the HTML standard has it. Chromium takes a text
+    before it that Tab does not stop at."""
+    page.add_init_script("""
+        const { showModal } = HTMLDialogElement.prototype;
+        HTMLDialogElement.prototype.showModal = function () {
+          showModal.call(this);
+          this.querySelector("a").focus();
+        };
+    """)
+
+
+@pytest.mark.parametrize("prepare", [None, standard_dialogs, old_swipe_page],
+                         ids=["new page", "standard dialogs", "older copy of the page"])
+def test_the_match_popup_keeps_the_keyboard_until_it_closes(fake, open_page, alice, bob, carol, prepare):
+    like(fake, bob, alice)
+    page = open_swipe_on(open_page, alice, bob, before_load=prepare)
+    popup = page.get_by_role("dialog", name="It's a Match!")
+    expect(popup).to_have_count(0)
+    like_button = page.get_by_role("button", name="Like")
+    like_button.focus()
+    page.keyboard.down("Enter")
+    expect(popup).to_be_visible()
+    # A screen reader reads the text that has the focus. It has no ring, since it is no button.
+    text = popup.get_by_text("You and bob can now message each other")
+    expect(text).to_be_focused()
+    expect(text).to_have_css("outline-style", "none")
+    # The Enter of the like is still held down. It and another one once liked
+    # Carol, whom the popup hides from view.
+    page.keyboard.down("Enter")
+    page.keyboard.up("Enter")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(600)
+    expect(page.locator("#profile-name")).to_have_text("carol")
+    expect(popup).to_be_visible()
+    expect(page.locator("[role=status]")).to_have_text("")
+
+    stops = set()
+    for _ in range(6):
+        page.keyboard.press("Tab")
+        stops.add(page.evaluate("document.activeElement.closest('dialog') ? document.activeElement.textContent : ''"))
+    # Between the last one and the first one, the focus can be on the browser itself
+    assert stops - {""} == {"Send a Message", "Keep Swiping"}
+
+    page.keyboard.press("Escape")
+    expect(popup).to_have_count(0)
+    expect(like_button).to_be_focused()
+    expect(page.get_by_role("status")).to_have_text("Next: carol")
+    assert fake.rows("swipes", swiper_id=alice.id, swiped_id=carol.id) == []
+    assert error_alerts(page) == []
+
+
+def test_an_older_copy_of_the_page_shows_the_popup_only_after_a_match(people, open_page, alice):
+    # Back can bring an older copy of the page and of its script, which come from the browser's cache then
+    def without_script(page):
+        old_swipe_page(page)
+        page.route("**/static/swipe.js", lambda route: route.fulfill(content_type="text/javascript", body=""))
+
+    page = open_page(alice, "/swipe", before_load=without_script)
+    popup = page.get_by_role("heading", name="It's a Match!")
+    expect(page.get_by_role("heading", name="Discover")).to_be_visible()
+    expect(popup).to_have_count(0)
+    # What the older script did after a match
+    page.evaluate("document.getElementById('match-overlay').classList.add('show')")
+    expect(popup).to_be_in_viewport()
+    assert page.locator(POPUP).bounding_box() == {"x": 0, "y": 0, **page.viewport_size}
+
+
+def test_the_second_click_of_a_slow_double_click_on_like_keeps_the_match_popup_open(fake, open_page, alice, bob):
+    like(fake, bob, alice)
+    page = open_swipe_on(open_page, alice, bob)
+    page.get_by_role("button", name="Like").click()
+    popup = page.get_by_role("dialog", name="It's a Match!")
+    expect(popup).to_be_visible()
+    # On many screens this link opens right under the pointer
+    link = popup.get_by_role("link", name="Send a Message")
+    settle(page)
+    second_click(page, link)
+    page.wait_for_timeout(300)
+    expect(page).to_have_url(re.compile("/swipe$"))
+    expect(popup).to_be_visible()
+    link.click()
+    expect(page).to_have_url(re.compile(r"/chat\?username=bob$"))
+
+
+@pytest.mark.parametrize("serve_page", [None, old_swipe_page], ids=["new page", "older copy of the page"])
+def test_the_match_popup_is_in_the_middle_of_the_page(fake, open_page, alice, bob, serve_page):
+    like(fake, bob, alice)
+    page = open_swipe_on(open_page, alice, bob, before_load=serve_page)
+    page.click("#btn-like")
+    expect(page.locator(POPUP)).to_be_visible()
+    settle(page)
+    box, viewport = page.locator(POPUP).bounding_box(), page.viewport_size
+    assert abs(box["x"] + box["width"] / 2 - viewport["width"] / 2) <= 1
+    assert abs(box["y"] + box["height"] / 2 - viewport["height"] / 2) <= 1
+    # The page behind it is darker
+    backdrop = "(popup) => getComputedStyle(popup, '::backdrop').backgroundColor"
+    assert page.locator(POPUP).evaluate(backdrop) == "rgba(0, 0, 0, 0.6)"
+
+
+def test_a_failure_behind_the_match_popup_is_told_once_the_popup_closes(fake, open_page, alice, bob):
+    like(fake, bob, alice)
+    page = open_swipe_on(open_page, alice, bob)
+    fail_swipe_requests(page, "GET")
+    page.get_by_role("button", name="Like").focus()
+    page.keyboard.press("Enter")
+    expect(page.locator(POPUP)).to_be_visible()
+    retry = page.locator("button", has_text="Try again")
+    expect(retry).to_be_visible()
+    page.wait_for_timeout(300)
+    expect(retry).not_to_be_focused()
+    # Nobody would see or hear it behind the popup
+    assert error_alerts(page) == []
+    page.keyboard.press("Escape")
+    expect(retry).to_be_focused()
+    expect(page.get_by_role("alert")).to_have_text("Something went wrong (error 500)")
+
+
 @pytest.mark.parametrize("kind, role, seconds", [("error", "alert", 8), ("success", "status", 3)])
 def test_a_toast_stays_long_enough_to_read(people, open_page, alice, kind, role, seconds):
     page = open_page(alice, "/profile", before_load=stop_clock)
@@ -260,6 +502,38 @@ def test_a_toast_stays_long_enough_to_read(people, open_page, alice, kind, role,
     expect(toast).to_be_visible()
     page.clock.run_for(1)
     expect(toast).to_have_count(0)
+
+
+def test_a_new_try_takes_away_the_error_of_the_last_one(fake, open_page, alice, bob, carol):
+    matched(fake, alice, bob)
+    alert = ".alert-toast.alert-error"
+
+    page = open_page(alice, "/chat?username=bob")
+    expect(page.get_by_text("Say hello")).to_be_visible()
+    page.route("**/api/chat", lambda route: route.abort() if route.request.method == "POST" else route.fallback())
+    field = page.get_by_role("textbox", name="Message")
+    field.fill("Hi Bob")
+    field.press("Enter")
+    expect(page.locator(alert)).to_be_visible()
+    held = hold(page, "POST", "/api/chat")
+    field.press("Enter")
+    wait_for(page, held)
+    # At once, and not only when its time is up
+    assert page.locator(alert).count() == 0
+
+    page = open_page(alice, "/swipe", before_load=lambda page: fail_swipe_requests(page, "GET"))
+    expect(page.locator(alert)).to_be_visible()
+    held = hold(page, "GET", "/api/swipe")
+    page.get_by_role("button", name="Try again").click()
+    wait_for(page, held)
+    assert page.locator(alert).count() == 0
+
+    page = open_form(open_page, "/login")
+    submit(page, email="a@example.com", password="secret1")
+    expect(page.locator(alert)).to_be_visible()
+    submit(page, password="")
+    expect(page.locator("#password-error")).to_be_visible()
+    assert page.locator(alert).count() == 0
 
 
 def test_other_news_stays_when_something_is_sent(fake, open_page, alice, bob):

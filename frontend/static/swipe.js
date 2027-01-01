@@ -18,15 +18,15 @@ const teachSkillsContainer = document.getElementById("teach-skills");
 const learnSkillsContainer = document.getElementById("learn-skills");
 const passBtn = document.getElementById("btn-pass");
 const likeBtn = document.getElementById("btn-like");
-const matchOverlay = document.getElementById("match-overlay");
+const matchDialog = findMatchDialog();
 const matchChatLink = document.getElementById("match-chat-link");
 const keepSwipingBtn = document.getElementById("btn-keep-swiping");
 
 // The Report button on the card and a status that tells screen readers how a
-// report went are made here rather than in swipe.html, so that an older copy
-// of the page works with this script. The status is on the page before it
-// says anything, since screen readers can miss a status that appears with its
-// text.
+// report went and who is on the card next are made here rather than in
+// swipe.html, so that an older copy of the page works with this script. The
+// status is on the page before it says anything, since screen readers can miss a
+// status that appears with its text.
 const reportBtn = document.createElement("button");
 reportBtn.type = "button";
 reportBtn.className = "report-btn";
@@ -44,6 +44,20 @@ const swipeStatus = document.createElement("p");
 swipeStatus.className = "visually-hidden";
 swipeStatus.setAttribute("role", "status");
 card.before(swipeStatus);
+
+// The popup that says that a like made a match. In an older copy of swipe.html it
+// is not a dialog yet, so its content moves to one.
+function findMatchDialog() {
+  const popup = document.getElementById("match-overlay");
+  if (popup instanceof HTMLDialogElement) return popup;
+  const dialog = document.createElement("dialog");
+  dialog.id = popup.id;
+  dialog.className = "match-popup";
+  dialog.setAttribute("aria-label", "It's a Match!");
+  dialog.append(...popup.firstElementChild.childNodes);
+  popup.replaceWith(dialog);
+  return dialog;
+}
 
 // shared marks a skill that fits one of yours
 function createSkillTag(skill, type, shared) {
@@ -121,9 +135,10 @@ async function loadProfile() {
 }
 
 function showNoMoreProfiles() {
+  // The card takes its name from the heading
   card.innerHTML = `
     <div style="text-align: center;">
-      <h2>No more profiles for now</h2>
+      <h2 id="profile-name">No more profiles for now</h2>
       <p>Check back later!</p>
     </div>
   `;
@@ -133,8 +148,9 @@ function showNoMoreProfiles() {
 
 // Loads the next profile, after which clicks count again. If loading fails, the
 // buttons are turned off, since there is no profile on the card to swipe on,
-// and the card gets a button that tries again.
-async function showNextProfile() {
+// and the card gets a button that tries again. matchSeen resolves when the match
+// popup closes, if the swipe before this opened it.
+async function showNextProfile(matchSeen = null) {
   retryBtn.remove();
   try {
     await loadProfile();
@@ -144,24 +160,43 @@ async function showNextProfile() {
     passBtn.disabled = true;
     likeBtn.disabled = true;
     nameEl.after(retryBtn);
-    // The focus can be on a button that is turned off now. The match popup
-    // covers the card, so it must not go there while that is open.
-    if (!matchOverlay.classList.contains("show")) focusUnlessMoved(retryBtn);
+    // Nothing behind the popup can be read or take the focus
+    await matchSeen;
+    // The focus can be on a button that is turned off now
+    focusUnlessMoved(retryBtn);
     // An error without a status is no answer from the server
     showAlert(err.status ? err.message : 'Check your connection and try again.', 'error');
   }
 }
 
-async function handleRetry() {
-  await showNextProfile();
-  // The focus was on the button. Unless it is there again, it goes to the card.
+function focusCard() {
   card.tabIndex = -1;
   focusUnlessMoved(card);
+}
+
+// After a swipe the focus stays on Like or Pass, so this tells screen readers who
+// is on the card now. When nobody is left, these buttons are off and the focus goes
+// to the card, which says so. After a failure it is on Try again already.
+function announceCard(swipedId) {
+  if (likeBtn.disabled) {
+    focusCard();
+  } else if (currentId !== swipedId) {
+    // The same person is on the card again when the swipe could not be saved
+    swipeStatus.textContent = [`Next: ${nameEl.textContent}`, fitEl?.textContent].filter(Boolean).join(". ");
+  }
+}
+
+async function handleRetry() {
+  clearAllErrors();
+  await showNextProfile();
+  // The focus was on the button. Unless it is there again, it goes to the card.
+  focusCard();
 }
 
 // Saves the swipe and shows the next profile. matchedUsername is set when this
 // like completes a match, which is announced once the like has been saved.
 async function goToNextProfile(swiped_id, direction, matchedUsername = null) {
+  swipeStatus.textContent = "";
   let saved = false;
   try {
     await api('/swipe', 'POST', {
@@ -172,15 +207,34 @@ async function goToNextProfile(swiped_id, direction, matchedUsername = null) {
   } catch (err) {
     showAlert(err.message, 'error');
   }
-  if (saved && matchedUsername) showMatch(matchedUsername);
-  await showNextProfile();
+  const matchSeen = saved && matchedUsername ? showMatch(matchedUsername) : null;
+  await showNextProfile(matchSeen);
+  // Nothing on the page behind the popup can be read or used until it closes
+  await matchSeen;
+  announceCard(swiped_id);
 }
 
+// Resolves once the user has closed the popup
 function showMatch(username) {
   const matchDesc = document.getElementById("match-desc");
   matchDesc.textContent = `You and ${username} can now message each other`;
   matchChatLink.href = `/chat?username=${encodeURIComponent(username)}`;
-  matchOverlay.classList.add("show");
+  // The focus starts on this text, so that screen readers read it. On the first
+  // button, an Enter that is still held down from the like would press it.
+  matchDesc.tabIndex = -1;
+  // The second click of a slow double click on Like comes after the popup has
+  // opened and would press the button that is under the pointer then
+  ignoreNextSecondClick();
+  matchDialog.showModal();
+  matchDesc.focus();
+  return new Promise((resolve) => {
+    matchDialog.addEventListener("close", () => {
+      // The focus goes back to Like. When that is off now, the browser can leave it
+      // on the popup, where nobody sees it.
+      if (matchDialog.contains(document.activeElement)) document.activeElement.blur();
+      resolve();
+    }, { once: true });
+  });
 }
 
 function handlePass() {
@@ -209,7 +263,7 @@ function handleLike() {
 // second click of a double click on Keep swiping would land on Like or Pass.
 function closeMatchPopup() {
   ignoreNextSecondClick();
-  matchOverlay.classList.remove("show");
+  matchDialog.close();
 }
 
 // Asks why the user reports the person on the card and sends the report. The
@@ -228,8 +282,10 @@ async function handleReport(event) {
   swipeStatus.textContent = message;
   showAlert(message, "success", { announced: true });
   await showNextProfile();
-  // The focus goes back to the button, which now reports the next person
-  if (reportBtn.isConnected && !reportBtn.disabled) focusUnlessMoved(reportBtn);
+  // The focus goes back to the button, which now reports the next person. When
+  // nobody is left, the button went with the card's content.
+  if (!reportBtn.isConnected) focusCard();
+  else if (!reportBtn.disabled) focusUnlessMoved(reportBtn);
 }
 
 passBtn.addEventListener("click", handlePass);
