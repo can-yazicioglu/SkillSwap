@@ -64,7 +64,7 @@ function removeMatch(item) {
     if (next) {
         next.querySelector('.match-username').focus();
     } else {
-        const heading = matchCount.closest('h2');
+        const heading = matchCount.closest('h1, h2');
         heading.tabIndex = -1;
         heading.focus();
     }

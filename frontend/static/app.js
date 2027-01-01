@@ -207,23 +207,43 @@ function createSkillTag(skillName, isTeaching = true) {
 
 // --- Navbar Helpers ---
 
+// Marks the link to the page that is open, for screen readers too
 function setActiveNavLink() {
-  const currentPage = window.location.pathname.split("/").pop() || "index.html";
   document.querySelectorAll(".navbar-links a").forEach((link) => {
-    const href = link.getAttribute("href");
-    if (href === currentPage) {
-      link.classList.add("active");
-    } else {
-      link.classList.remove("active");
-    }
+    const isCurrent = link.getAttribute("href") === window.location.pathname;
+    link.classList.toggle("active", isCurrent);
+    if (isCurrent) link.setAttribute("aria-current", "page");
   });
 }
 
+// Opens or closes the menu that the navbar has on a narrow screen
 function toggleMobileNav() {
   const navLinks = document.querySelector(".navbar-links");
   if (navLinks) {
-    navLinks.classList.toggle("show");
+    const open = navLinks.classList.toggle("show");
+    document.querySelector(".hamburger")?.setAttribute("aria-expanded", String(open));
   }
+}
+
+// Escape closes the menu, unless it closes something else, such as a dialog over
+// the page or the suggestions under a field. A focus on one of the links goes back
+// to the button that opened the menu.
+function closeMobileNavOnEscape(event) {
+  const openMenu = document.querySelector(".navbar-links.show");
+  if (event.key !== "Escape" || event.defaultPrevented || !openMenu || document.querySelector("dialog[open]")) return;
+  const hadFocus = openMenu.contains(document.activeElement);
+  toggleMobileNav();
+  if (hadFocus) document.querySelector(".hamburger").focus();
+}
+
+// Not every browser moves the focus when a link leads to another part of the
+// page, so the skip link does that here. The content takes the focus only for
+// this, since a click anywhere on it would move the focus there otherwise.
+function focusContent() {
+  const content = document.getElementById("main");
+  content.tabIndex = -1;
+  content.addEventListener("blur", () => content.removeAttribute("tabindex"), { once: true });
+  content.focus();
 }
 
 // --- Validation Helpers ---
@@ -264,6 +284,12 @@ setActiveNavLink()
 const hamburgerBtn = document.querySelector(".hamburger")
 if (hamburgerBtn) {
   hamburgerBtn.addEventListener("click", toggleMobileNav)
+  document.addEventListener("keydown", closeMobileNavOnEscape)
+}
+
+const skipLink = document.querySelector(".skip-link")
+if (skipLink) {
+  skipLink.addEventListener("click", focusContent)
 }
 
 const logoutBtn = document.getElementById("logout-btn")

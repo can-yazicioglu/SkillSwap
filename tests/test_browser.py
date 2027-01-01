@@ -979,10 +979,15 @@ def test_new_messages_scroll_into_view_only_at_the_bottom(fake, open_page, alice
 def test_the_chat_works_with_an_older_copy_of_the_page(fake, open_page, alice, bob):
     # A browser can keep chat.html from before the live updates and still load the new script
     old_page = (main.TEMPLATES_DIR / "chat.html").read_text()
-    for added in (' aria-label="Back to matches"', ' aria-hidden="true"', ' role="heading" aria-level="1"',
-                  ' aria-label="Message" autocomplete="off"', ' type="button"'):
+    for added, before in ((' aria-label="Back to matches"', ""), (' aria-hidden="true"', ""),
+                          (' role="heading" aria-level="1"', ""), (' aria-label="Message" autocomplete="off"', ""),
+                          (' type="button" id="send-btn"', ' id="send-btn"'),
+                          ('<a class="skip-link" href="#main">Skip to content</a>', ""),
+                          (' aria-label="Menu" aria-expanded="false" aria-controls="navbar-links"', ""),
+                          ('<button type="button" id="logout-btn">Logout</button>',
+                           '<a href="#" id="logout-btn">Logout</a>')):
         assert old_page.count(added) == 1
-        old_page = old_page.replace(added, "")
+        old_page = old_page.replace(added, before)
     matched(fake, alice, bob)
     message(fake, bob, alice, "Hi Alice")
 

@@ -7,23 +7,25 @@
     <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
     <!-- Navbar with Logo -->
     <nav class="navbar">
     <a href="/" class="navbar-brand">
-        <img src="/static/logo.png" alt="SkillSwap">
+        <img src="/static/logo.png" alt="">
         SkillSwap
     </a>
-    <button class="hamburger">&#9776;</button>
-    <div class="navbar-links">
+    <button type="button" class="hamburger" aria-label="Menu" aria-expanded="false" aria-controls="navbar-links">&#9776;</button>
+    <div class="navbar-links" id="navbar-links">
         <a href="/swipe">Swipe</a>
         <a href="/matches">Matches</a>
         <a href="/profile">Profile</a>
-        <a href="#" id="logout-btn">Logout</a>
+        <button type="button" id="logout-btn">Logout</button>
     </div>
 </nav>
 
     <!-- Chat Layout -->
-    <div style="display: flex; flex-direction: column; height: calc(100vh - 70px);">
+    <main id="main" style="display: flex; flex-direction: column; height: calc(100vh - 70px);">
         <!-- Chat Header -->
         <div style="background: white; padding: 1rem; border-bottom: 1px solid #e5e7eb; display: flex; align-items: center; gap: 1rem;">
             <a href="/matches" aria-label="Back to matches" style="color: #1f2937; text-decoration: none; font-size: 1.5rem;">←</a>
@@ -41,7 +43,7 @@
             <input type="text" id="message-input" class="form-input" placeholder="Type a message..." aria-label="Message" autocomplete="off" style="flex: 1;">
             <button type="button" id="send-btn" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; border: none; padding: 0.75rem 1.5rem; border-radius: 8px; cursor: pointer; font-weight: bold;">Send</button>
         </div>
-    </div>
+    </main>
 
     <script type="module" src="/static/app.js"></script>
     <script type="module" src="/static/chat.js"></script>

@@ -54,6 +54,14 @@
   box-sizing: border-box;
 }
 
+/* When the page scrolls to what has the focus, this keeps it clear of the navbar,
+   which covers the top of the window. With a scroll-padding of the page instead, it
+   would scroll up while the focus moves through the navbar, which is always in view. */
+main,
+main * {
+  scroll-margin-top: 68px;
+}
+
 body {
   font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
   background: var(--bg-gradient);
@@ -82,7 +90,9 @@ h1 {
   font-weight: 700;
 }
 
-h2 {
+/* Every page has one h1, and the levels below it skip none. The class gives an
+   h1 the size of an h2. */
+h2, .h2 {
   font-size: 1.5rem;
   font-weight: 600;
 }
@@ -107,6 +117,28 @@ p {
 
 .text-center {
   text-align: center;
+}
+
+/* --- Skip link --- */
+/* The first stop of the Tab key on a page with a navbar, and not shown until then */
+.skip-link {
+  position: fixed;
+  top: 10px;
+  left: 16px;
+  z-index: 1001;
+  padding: 8px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-white);
+  color: var(--text-dark);
+  font-weight: 600;
+}
+
+.skip-link:not(:focus) {
+  transform: translateY(-200%);
+}
+
+#main:focus {
+  outline: none;
 }
 
 /* --- Navbar --- */
@@ -143,7 +175,8 @@ p {
   gap: 8px;
 }
 
-.navbar-links a {
+.navbar-links a,
+.navbar-links button {
   color: rgba(255, 255, 255, 0.7);
   padding: 8px 16px;
   border-radius: var(--radius-sm);
@@ -152,7 +185,18 @@ p {
   transition: var(--transition);
 }
 
-.navbar-links a:hover {
+/* Logout looks like the links next to it */
+.navbar-links button {
+  border: none;
+  background: none;
+  font-family: inherit;
+  line-height: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+.navbar-links a:hover,
+.navbar-links button:hover {
   color: var(--text-white);
   background: rgba(255, 255, 255, 0.1);
 }
@@ -160,6 +204,9 @@ p {
 .navbar-links a.active {
   color: var(--text-white);
   background: rgba(255, 255, 255, 0.15);
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 6px;
 }
 
 .hamburger {
@@ -438,6 +485,8 @@ textarea.form-input {
   padding: 9px 12px;
   border-radius: 6px;
   cursor: pointer;
+  /* When the page scrolls down to one, a little of what comes after it shows too */
+  scroll-margin-bottom: 5px;
 }
 
 .skill-suggestion:hover,
@@ -1073,7 +1122,8 @@ textarea.form-input {
     display: flex;
   }
 
-  .navbar-links a {
+  .navbar-links a,
+  .navbar-links button {
     width: 100%;
     padding: 12px 16px;
   }
@@ -1084,13 +1134,13 @@ textarea.form-input {
   }
 
   h1 { font-size: 1.6rem; }
-  h2 { font-size: 1.3rem; }
+  h2, .h2 { font-size: 1.3rem; }
 }
 
 /* --- Responsive: Small phones --- */
 @media (max-width: 480px) {
   h1 { font-size: 1.4rem; }
-  h2 { font-size: 1.15rem; }
+  h2, .h2 { font-size: 1.15rem; }
   h3 { font-size: 1.05rem; }
 
   .btn {
