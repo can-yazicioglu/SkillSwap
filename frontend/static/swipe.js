@@ -226,7 +226,7 @@ async function handleReport(event) {
   }
   const message = `${outcome} You will not see them in Swipe again.`;
   swipeStatus.textContent = message;
-  showAlert(message, "success");
+  showAlert(message, "success", { announced: true });
   await showNextProfile();
   // The focus goes back to the button, which now reports the next person
   if (reportBtn.isConnected && !reportBtn.disabled) focusUnlessMoved(reportBtn);

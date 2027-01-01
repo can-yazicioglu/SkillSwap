@@ -5,7 +5,8 @@ import pytest
 from playwright.sync_api import expect
 
 from backend.database import save_profile
-from test_browser import BUBBLES, MATCH_NAMES, like, matched, message
+from test_browser import (BUBBLES, MATCH_NAMES, like, matched, message, open_swipe_on, report_button, send_report,
+                          stop_clock)
 
 PHONE = {"width": 390, "height": 844}
 # What is left of a screen of 1280 by 1024 when someone zooms in to 400 percent
@@ -45,12 +46,23 @@ def visit(path, shows, signed_in=True, answer=None):
     return open_state
 
 
+def show_toast(kind):
+    """Shows a toast that stays, since no timer runs that would take it away"""
+    return lambda page: page.evaluate("""(kind) => {
+        const { setTimeout } = window;
+        window.setTimeout = () => 0;
+        showAlert("Something happened", kind);
+        window.setTimeout = setTimeout;
+    }""", kind)
+
+
 def suggest(page):
     page.locator("#learn-skill-input").press_sequentially("g")
     page.locator("[role=option]").first.wait_for()
     page.keyboard.press("ArrowDown")
 
 
+SWIPE = visit("/swipe", ".swipe-fit")
 PROFILE = visit("/profile", ".skill-tag")
 
 
@@ -234,3 +246,51 @@ def test_what_a_screen_reader_finds_on_the_profile_page(people, open_page, alice
           - text: Python
           - link "Edit Profile"
     """)
+
+
+@pytest.mark.parametrize("kind, role, seconds", [("error", "alert", 8), ("success", "status", 3)])
+def test_a_toast_stays_long_enough_to_read(people, open_page, alice, kind, role, seconds):
+    page = open_page(alice, "/profile", before_load=stop_clock)
+    expect(page.locator(".skill-tag").first).to_be_visible()
+    page.evaluate("(kind) => showAlert('Something happened', kind)", kind)
+    toast = page.get_by_role(role)
+    expect(toast).to_have_text("Something happened")
+    page.clock.run_for(seconds * 1000 - 1)
+    page.wait_for_timeout(500)
+    expect(toast).to_be_visible()
+    page.clock.run_for(1)
+    expect(toast).to_have_count(0)
+
+
+def test_other_news_stays_when_something_is_sent(fake, open_page, alice, bob):
+    matched(fake, alice, bob)
+    page = open_page(alice, "/chat?username=bob")
+    expect(page.get_by_text("Say hello")).to_be_visible()
+    show_toast("success")(page)
+    field = page.get_by_role("textbox", name="Message")
+    field.fill("Hi Bob")
+    field.press("Enter")
+    expect(page.locator(BUBBLES)).to_have_count(1)
+    expect(page.locator(".alert-success")).to_be_visible()
+
+
+def test_a_toast_does_not_keep_the_pointer_from_the_page(people, open_page, alice):
+    page = SWIPE(open_page, alice)
+    show_toast("error")(page)
+    settle(page)
+    link = page.get_by_role("link", name="Matches")
+    # Over the link to the matches
+    box = link.bounding_box()
+    page.add_style_tag(content=f".alert-toast {{ top: {box['y']}px !important; left: {box['x']}px !important; }}")
+    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    expect(page).to_have_url(re.compile("/matches$"))
+
+
+def test_news_is_read_once(fake, open_page, alice, bob, carol):
+    # What a toast says is in the status of the page too, so the toast is for the eyes only
+    page = open_swipe_on(open_page, alice, bob)
+    report_button(page, "bob").click()
+    send_report(page, "bob", "spam")
+    expect(page.locator(".alert-success")).to_be_visible()
+    expect(page.get_by_role("status")).to_have_text("Thanks for reporting bob. You will not see them in Swipe again.")
+    expect(page.locator(".alert-success")).to_have_attribute("aria-hidden", "true")

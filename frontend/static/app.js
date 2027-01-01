@@ -70,6 +70,8 @@ async function currentSession(signal) {
 // request that the page can do without. When it fails, the page stays, even
 // without a session, and the console says nothing.
 async function api(endpoint, method = "GET", body = null, { signal, quiet = false } = {}) {
+  // Sending a change can be the next try after one that failed
+  if (method !== "GET") removeErrorToast();
   const session = await currentSession(signal);
 
   // Throw instead of returning nothing, so a caller cannot mistake this for a success.
@@ -153,6 +155,7 @@ function clearError(fieldId) {
 }
 
 function clearAllErrors() {
+  removeErrorToast();
   document.querySelectorAll(".form-error").forEach((el) => {
     el.textContent = "";
     el.classList.remove("show");
@@ -163,23 +166,38 @@ function clearAllErrors() {
   });
 }
 
-// Alert toast
-function showAlert(message, type = "info") {
+// How long a toast stays on the page. An error says what to do next, so there is
+// more time to read it.
+const TOAST_MS = 3000;
+const ERROR_TOAST_MS = 8000;
+
+// Alert toast. announced is for a message that the page also puts in a status of
+// its own, where screen readers read it.
+function showAlert(message, type = "info", { announced = false } = {}) {
   // Remove any existing toast
   const existing = document.querySelector(".alert-toast");
   if (existing) existing.remove();
 
   const alert = document.createElement("div");
   alert.className = `alert alert-${type} alert-toast`;
-  // Screen readers read an error as soon as it appears
-  if (type === "error") alert.setAttribute("role", "alert");
+  if (announced) {
+    alert.setAttribute("aria-hidden", "true");
+  } else {
+    // Screen readers read an error as soon as it appears
+    alert.setAttribute("role", type === "error" ? "alert" : "status");
+  }
   alert.textContent = message;
   document.body.appendChild(alert);
 
   setTimeout(() => {
     alert.classList.add("fade-out");
     alert.addEventListener("animationend", () => alert.remove());
-  }, 3000);
+  }, type === "error" ? ERROR_TOAST_MS : TOAST_MS);
+}
+
+// For a new try, which makes the error of the last one out of date
+function removeErrorToast() {
+  document.querySelector(".alert-toast.alert-error")?.remove();
 }
 
 // --- Avatar & Skill Tag Generators ---

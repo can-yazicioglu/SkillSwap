@@ -44,10 +44,9 @@ function showMatches() {
 // Shows a toast. An error toast is an alert, which screen readers read at
 // once, and other news goes to the status for them.
 function say(message, type) {
-    if (type !== 'error') {
-        matchStatus.textContent = message;
-    }
-    showAlert(message, type);
+    const announced = type !== 'error';
+    if (announced) matchStatus.textContent = message;
+    showAlert(message, type, { announced });
 }
 
 // Takes the row off the list. If the focus was on it, it goes to the row that

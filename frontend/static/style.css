@@ -1039,8 +1039,9 @@ textarea.form-input {
   line-height: 1.5;
 }
 
-/* Alert toast (positioned fixed) */
+/* Alert toast (positioned fixed). It lets clicks through to what it covers. */
 .alert-toast {
+  pointer-events: none;
   position: fixed;
   top: 80px;
   left: 50%;

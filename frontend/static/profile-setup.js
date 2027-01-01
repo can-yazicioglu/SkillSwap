@@ -105,7 +105,7 @@ function createSkillList(type) {
     const listed = findListed(input.value);
     if (listed) {
       skillStatus.textContent = `${listed} is already in this list`;
-      showAlert(skillStatus.textContent);
+      showAlert(skillStatus.textContent, 'info', { announced: true });
     }
     addTyped();
     // Ready for the next skill
