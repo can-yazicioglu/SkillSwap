@@ -1,8 +1,17 @@
-"""Checks that people can use the pages with a screen reader, with the keyboard alone and with weaker eyesight."""
+"""Checks that people can use the pages with a screen reader, with the keyboard alone and with weaker eyesight.
+
+axe-core looks at every page in every state worth a look, and so does a check
+of the contrast of each text and field. A program finds only some of the
+problems, so the other tests use the pages the way these people do. The
+yardstick is level AA of the Web Content Accessibility Guidelines (WCAG) 2.2.
+"""
+import base64
 import re
+from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
+from axe_playwright_python.sync_playwright import Axe
 from playwright.sync_api import expect
 
 import main
@@ -11,7 +20,13 @@ from test_browser import (BUBBLES, MATCH_NAMES, error_alerts, fail_swipe_request
                           open_form, open_matches, open_profile_setup, open_swipe_on, report_button, report_dialog,
                           second_click, send_report, stop_clock, wait_for)
 
+CONTRAST = (Path(__file__).resolve().parent / "contrast.js").read_text()
+HIDE_TEXTS = "*, ::placeholder { color: transparent !important; transition: none !important; }"
+AXE_RULES = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]
+
 PHONE = {"width": 390, "height": 844}
+# High enough to have all of each page in view
+WHOLE_PAGE = [{"width": 390, "height": 1100}, {"width": 1280, "height": 1100}]
 # What is left of a screen of 1280 by 1024 when someone zooms in to 400 percent
 ZOOMED_IN = {"width": 320, "height": 256}
 # What a browser leaves of the screen of a phone that is held sideways
@@ -40,6 +55,26 @@ def settle(page):
     page.evaluate("() => Promise.allSettled(document.getAnimations().map((animation) => animation.finished))")
 
 
+def axe_problems(page):
+    """What axe-core finds wrong with the page: the rule, the element and the reason"""
+    answer = Axe().run(page, options={"runOnly": AXE_RULES, "resultTypes": ["violations"]}).response
+    return [f"{rule['id']}: {node['html']} {node['failureSummary']}"
+            for rule in answer["violations"] for node in rule["nodes"]]
+
+
+def faint_parts(page, parts=None):
+    """What is too faint against its surroundings, out of these parts or else of all texts and fields in view"""
+    page.add_script_tag(content=CONTRAST)
+    if parts is None:
+        parts = page.evaluate("findParts()")
+    assert parts
+    hidden = page.add_style_tag(content=HIDE_TEXTS)
+    picture = base64.b64encode(page.screenshot()).decode()
+    hidden.evaluate("(style) => style.remove()")
+    return page.evaluate("([picture, parts]) => findFaint(picture, parts)",
+                         [f"data:image/png;base64,{picture}", parts])
+
+
 def visit(path, shows, signed_in=True, answer=None):
     """A state of a page: how it opens, also when its first request to the API gets this answer"""
     def prepare(page):
@@ -54,10 +89,30 @@ def visit(path, shows, signed_in=True, answer=None):
     return open_state
 
 
+def after(open_state, act, shows):
+    """A state of a page: what it shows after someone did something on it"""
+    def open_next(open_page, alice):
+        page = open_state(open_page, alice)
+        act(page)
+        expect(page.locator(shows).first).to_be_visible()
+        return page
+
+    return open_next
+
+
+def form(path):
+    return lambda open_page, alice: open_form(open_page, path)
+
+
 def submit(page, **fields):
     for name, value in fields.items():
         page.fill(f"#{name.replace('_', '-')}", value)
     page.click("button[type=submit]")
+
+
+def sign_up(page):
+    page.evaluate("window.supabaseStubSignUp = {}")
+    submit(page, username="newcomer", email="newcomer@example.com", password="secret1", confirm_password="secret1")
 
 
 def show_toast(kind):
@@ -76,8 +131,92 @@ def suggest(page):
     page.keyboard.press("ArrowDown")
 
 
+def open_menu(page):
+    page.set_viewport_size(PHONE)
+    page.get_by_role("button", name="Menu").click()
+
+
+FAILURE = {"status": 500, "content_type": "text/plain", "body": "Internal Server Error"}
 SWIPE = visit("/swipe", ".swipe-fit")
+MATCHES = visit("/matches", MATCH_NAMES)
+CHAT = visit("/chat?username=carol", BUBBLES)
 PROFILE = visit("/profile", ".skill-tag")
+STATES = {
+    "start page": visit("/", "h1", signed_in=False),
+    "unknown page": visit("/no-such-page", "h1", signed_in=False),
+    "login": form("/login"),
+    "login, fields left empty": after(form("/login"), submit, "#email-error"),
+    "signup, fields left empty": after(form("/signup"), submit, "#email-error"),
+    "signup, address to confirm": after(form("/signup"), sign_up, "#signup-confirm"),
+    "swipe": SWIPE,
+    "swipe, match": after(SWIPE, lambda page: page.click("#btn-like"), POPUP),
+    "swipe, report without a reason": after(
+        SWIPE, lambda page: (report_button(page, "bob").click(), page.click("text=Send report")), ".form-error.show"),
+    "swipe, nobody left": visit("/swipe", f"text={NOBODY_LEFT}", answer={"content_type": "application/json", "body": "null"}),
+    "swipe, not loaded": visit("/swipe", "text=Try again", answer=FAILURE),
+    "matches": MATCHES,
+    "matches, menu open": after(MATCHES, open_menu, "#logout-btn"),
+    "matches, nothing found": after(MATCHES, lambda page: page.fill("#search-matches", "zz"), "text=No matches found"),
+    "matches, unmatch dialog": after(
+        MATCHES, lambda page: page.click("text=Unmatch >> nth=0"), "text=Unmatch carol?"),
+    "matches, none": visit("/matches", "text=Swipe more", answer={"json": {"usernames": [], "matches": []}}),
+    "matches, not loaded": visit("/matches", ".load-notice", answer=FAILURE),
+    "chat": CHAT,
+    "chat, error toast": after(CHAT, show_toast("error"), ".alert-error"),
+    "chat, success toast": after(CHAT, show_toast("success"), ".alert-success"),
+    "chat, other toast": after(CHAT, show_toast("info"), ".alert-info"),
+    "chat, no messages": visit("/chat?username=dave", "text=Say hello"),
+    "chat, closed": visit("/chat?username=bob", ".chat-status-error"),
+    "profile": PROFILE,
+    "profile, not loaded": visit("/profile", ".load-notice", answer=FAILURE),
+    "profile setup": after(visit("/profile-setup", ".skill-tag"), suggest, "[role=option][aria-selected=true]"),
+    "profile setup, not loaded": visit("/profile-setup", ".load-notice", answer=FAILURE),
+}
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_every_page_passes_the_checks_of_axe_and_is_easy_to_see(people, open_page, alice, state):
+    page = STATES[state](open_page, alice)
+    for size in WHOLE_PAGE:
+        page.set_viewport_size(size)
+        settle(page)
+        assert page.evaluate("document.documentElement.scrollHeight <= innerHeight")
+        assert axe_problems(page) == []
+        assert faint_parts(page) == []
+        # The heading behind an open dialog counts too
+        assert page.locator("h1:visible, [role=heading][aria-level='1']:visible").count() == 1
+
+    page.set_viewport_size(ZOOMED_IN)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "the page scrolls sideways"
+
+
+def test_the_checks_find_what_they_look_for(open_page):
+    page = open_page(None, "/")
+    # Two tiny links next to each other, one of them without a name, a colour that
+    # stands out on one end of a gradient only, which axe-core cannot tell, a faint
+    # text that lets clicks through to what it covers, and fields that only a
+    # border or only their fill can set apart from the page
+    page.set_content("""<!DOCTYPE html><html lang="en"><title>A page with problems</title>
+        <style>
+          a { float: left; width: 10px; height: 10px; } p { color: #CED2E6; }
+          input { height: 50px; margin: 10px; border: 0 solid black; background: #F0F0F5; }
+        </style>
+        <main style="min-height: 100vh; background: linear-gradient(90deg, #3375C0, #7B2FBE);">
+          <h1 style="color: white;">Problems</h1>
+          <p>Hard to read</p><p style="text-align: right;">Easy to read</p>
+          <a href="/here" aria-label="Here"></a><a href="/there"></a>
+          <input id="on-the-gradient" aria-label="On the gradient">
+          <div style="background: white;">
+            <input id="without-border" aria-label="Without a border">
+            <input id="with-border" aria-label="With a border" style="border-width: 1px;">
+          </div>
+        </main>
+        <div role="status" style="position: fixed; bottom: 0; background: white; color: #888; pointer-events: none;">
+          A faint toast</div>""")
+    assert sorted(problem.split(":")[0] for problem in axe_problems(page)) == [
+        "color-contrast", "link-name", "target-size", "target-size"]
+    assert faint_parts(page) == ["Hard to read (3.1 instead of 4.5)", "A faint toast (3.5 instead of 4.5)",
+                                 "the field without-border (1.1 instead of 3)"]
 
 
 WITH_MENU = {
@@ -713,6 +852,22 @@ def test_an_error_in_the_report_dialog_is_read_after_enter(fake, open_page, alic
     page.keyboard.press("Enter")
     # The dialog has another alert, for a report that could not be sent
     expect(dialog.get_by_role("alert").filter(has_text="Choose why you are reporting them.")).to_have_count(1)
+
+
+def test_a_wrong_field_shows_that_it_has_the_focus(open_page):
+    page = open_form(open_page, "/login")
+    submit(page)
+    expect(page.locator("#email")).to_be_focused()
+    settle(page)
+
+    def ring(field):
+        # Just outside the edge, which is red with and without the focus
+        box = page.locator(field).bounding_box()
+        return {"name": field, "box": [box["x"] - 3, box["y"] + 10, 1, 10], "colors": ["rgb(255, 255, 255)"],
+                "opacity": 1, "needed": 3}
+
+    # Only the other field has nothing around it that stands out from the white card
+    assert faint_parts(page, [ring("#email"), ring("#password")]) == ["#password (1.0 instead of 3)"]
 
 
 @pytest.mark.parametrize("kind, role, seconds", [("error", "alert", 8), ("success", "status", 3)])

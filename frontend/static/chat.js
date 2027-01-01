@@ -19,7 +19,7 @@ const sendButton = document.getElementById('send-btn');
 // The position keeps the hidden name of the sender in the bubble. Without it, the
 // page would become as long as the whole conversation.
 const RECEIVED_STYLE = 'position: relative; align-self: flex-start; max-width: 70%; background: #f3f4f6; padding: 0.75rem; border-radius: 15px; border-bottom-left-radius: 5px;';
-const SENT_STYLE = 'position: relative; align-self: flex-end; max-width: 70%; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 0.75rem; border-radius: 15px; border-bottom-right-radius: 5px;';
+const SENT_STYLE = 'position: relative; align-self: flex-end; max-width: 70%; background: #2D2A6B; color: white; padding: 0.75rem; border-radius: 15px; border-bottom-right-radius: 5px;';
 
 // While the page is shown it checks for new messages this often. After a failed
 // check it waits twice as long each time, up to MAX_RETRY_DELAY_MS.
@@ -114,7 +114,7 @@ function createMessageBubble(content, timeString, isMine) {
     contentDiv.textContent = content;
 
     const timeDiv = document.createElement('div');
-    timeDiv.style.cssText = 'font-size: 0.7rem; opacity: 0.8; margin-top: 0.25rem;';
+    timeDiv.style.cssText = 'font-size: 0.7rem; opacity: 0.9; margin-top: 0.25rem;';
     timeDiv.textContent = timeString;
 
     messageDiv.append(senderSpan, contentDiv, timeDiv);

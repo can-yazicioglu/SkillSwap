@@ -4,10 +4,11 @@
 
 /* --- CSS Variables --- */
 :root {
-  /* Primary colours */
-  --primary-blue: #4A90D9;
+  /* Primary colours. White text needs a contrast of at least 4.5:1 on all of
+     the gradient, so the blue cannot be much lighter than this. */
+  --primary-blue: #3375C0;
   --primary-purple: #7B2FBE;
-  --primary-gradient: linear-gradient(135deg, #4A90D9, #7B2FBE);
+  --primary-gradient: linear-gradient(135deg, var(--primary-blue), var(--primary-purple));
 
   /* Accent colours */
   --accent-pink: #E91E8C;
@@ -17,18 +18,22 @@
   --accent-green: #43A047;
 
   /* Background colours */
-  --bg-gradient: linear-gradient(135deg, #4A90D9, #7B2FBE);
+  --bg-gradient: var(--primary-gradient);
   --bg-white: #FFFFFF;
   --bg-light: #F5F5F5;
   --bg-input: #F0F0F5;
   --bg-navbar: #1A1A2E;
   --bg-dark: #121212;
 
-  /* Text colours */
+  /* Text colours. Each has a contrast of at least 4.5:1 on the backgrounds it
+     is used on, which tests/test_accessibility.py measures on every page. */
   --text-white: #FFFFFF;
   --text-dark: #1A1A2E;
-  --text-muted: #888899;
+  --text-muted: #5C5C70;
   --text-light: rgba(255, 255, 255, 0.85);
+  --text-error: #C62828;
+  --text-teach: #256B2A;
+  --text-learn: #2461A8;
 
   /* Shadows */
   --shadow-sm: 0 2px 4px rgba(0, 0, 0, 0.1);
@@ -288,10 +293,12 @@ p {
   color: var(--text-dark);
 }
 
+/* The fill hardly stands out from the white of a card, so the edge has a contrast
+   of at least 3:1 with both */
 .form-input {
-  padding: 12px 16px;
+  padding: 13px 17px;
   background: var(--bg-input);
-  border: 2px solid transparent;
+  border: 1px solid #88889B;
   border-radius: var(--radius-sm);
   font-size: 1rem;
   font-family: inherit;
@@ -302,11 +309,22 @@ p {
 
 .form-input:focus {
   border-color: var(--primary-purple);
-  box-shadow: 0 0 0 3px rgba(123, 47, 190, 0.15);
+  box-shadow: 0 0 0 1px var(--primary-purple), 0 0 0 4px rgba(123, 47, 190, 0.15);
+}
+
+.form-input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
 }
 
 .form-input.error {
   border-color: var(--accent-red);
+  box-shadow: 0 0 0 1px var(--accent-red);
+}
+
+/* The edge stays red, so only the ring around it shows which field has the focus */
+.form-input.error:focus {
+  box-shadow: 0 0 0 1px var(--accent-red), 0 0 0 4px rgba(123, 47, 190, 0.7);
 }
 
 textarea.form-input {
@@ -316,7 +334,7 @@ textarea.form-input {
 
 .form-error {
   font-size: 0.8rem;
-  color: var(--accent-red);
+  color: var(--text-error);
   display: none;
   margin-top: 2px;
 }
@@ -428,12 +446,12 @@ textarea.form-input {
 
 .skill-tag-teach {
   background: rgba(67, 160, 71, 0.15);
-  color: var(--accent-green);
+  color: var(--text-teach);
 }
 
 .skill-tag-learn {
   background: rgba(74, 144, 217, 0.15);
-  color: var(--primary-blue);
+  color: var(--text-learn);
 }
 
 /* A skill on the swipe card that fits one of yours */
@@ -520,10 +538,9 @@ textarea.form-input {
   outline-offset: -2px;
 }
 
-/* Darker than --text-muted, for a contrast of at least 4.5:1 on both backgrounds */
 .skill-suggestion-people {
   font-size: 0.85rem;
-  color: #5C5C70;
+  color: var(--text-muted);
 }
 
 /* Text that people write, such as a link in a bio, a long skill name or a
@@ -611,7 +628,7 @@ textarea.form-input {
   height: 70px;
   border-radius: var(--radius-full);
   border: 3px solid var(--accent-red);
-  background: transparent;
+  background: var(--bg-white);
   color: var(--accent-red);
   font-size: 1.5rem;
   cursor: pointer;
@@ -622,8 +639,7 @@ textarea.form-input {
 }
 
 .swipe-btn-pass:hover {
-  background: var(--accent-red);
-  color: var(--text-white);
+  background: #FDECEA;
   transform: scale(1.1);
 }
 
@@ -632,7 +648,7 @@ textarea.form-input {
   height: 70px;
   border-radius: var(--radius-full);
   border: 3px solid var(--accent-green);
-  background: transparent;
+  background: var(--bg-white);
   color: var(--accent-green);
   font-size: 1.5rem;
   cursor: pointer;
@@ -643,8 +659,7 @@ textarea.form-input {
 }
 
 .swipe-btn-match:hover {
-  background: var(--accent-green);
-  color: var(--text-white);
+  background: #E8F5E9;
   transform: scale(1.1);
 }
 
@@ -989,11 +1004,6 @@ textarea.form-input {
   font-weight: 600;
 }
 
-/* Darker than --accent-red, which has a contrast of only 4.2:1 on white */
-.report-dialog .form-error {
-  color: #C62828;
-}
-
 .report-failure {
   margin-top: 16px;
   padding: 8px 12px;
@@ -1021,14 +1031,12 @@ textarea.form-input {
   gap: 2px 8px;
 }
 
-/* The last message of a match, on one line. The grey is darker than
-   --text-muted, so that the small text has a contrast of at least 4.5:1 on
-   the white row and on its hover background. */
+/* The last message of a match, on one line */
 .match-last-message {
   display: flex;
   margin-top: 2px;
   font-size: 0.85rem;
-  color: #5C5C70;
+  color: var(--text-muted);
   white-space: nowrap;
 }
 
@@ -1053,7 +1061,7 @@ textarea.form-input {
   flex-shrink: 0;
   margin-left: auto;
   font-size: 0.75rem;
-  color: #5C5C70;
+  color: var(--text-muted);
   white-space: nowrap;
 }
 
@@ -1064,23 +1072,23 @@ textarea.form-input {
   font-weight: 500;
 }
 
+/* These cover the page, so what is under them must not shine through the text */
 .alert-success {
-  background: rgba(40, 150, 45, 0.65);
+  background: #2E7D32;
   color: var(--text-white);
 }
 
 .alert-error {
-  background: rgba(169, 45, 43, 0.65);
+  background: #C62828;
   color: var(--text-white);
 }
 
 .alert-info {
-  background: rgba(55, 111, 171, 0.65);
+  background: #2461A8;
   color: var(--text-white);
 }
 
-/* A message in a card, shown in place of its form. The alert backgrounds are
-   see-through, so white text on them is too faint over the white card. */
+/* A message in a card, shown in place of its form */
 .form-notice {
   padding: 12px 16px;
   border: 1px solid #A5D6A7;

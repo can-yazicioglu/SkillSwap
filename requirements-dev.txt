@@ -1,4 +1,5 @@
 -r requirements.txt
+axe-playwright-python==0.1.10
 httpx2==2.16.2
 playwright==1.65.2
 pytest==9.2.0
