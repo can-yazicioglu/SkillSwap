@@ -8,8 +8,8 @@ from playwright.sync_api import expect
 import main
 from backend.database import save_profile
 from test_browser import (BUBBLES, MATCH_NAMES, error_alerts, fail_swipe_requests, hold, like, matched, message,
-                          open_form, open_matches, open_profile_setup, open_swipe_on, report_button, second_click,
-                          send_report, stop_clock, wait_for)
+                          open_form, open_matches, open_profile_setup, open_swipe_on, report_button, report_dialog,
+                          second_click, send_report, stop_clock, wait_for)
 
 PHONE = {"width": 390, "height": 844}
 # What is left of a screen of 1280 by 1024 when someone zooms in to 400 percent
@@ -636,6 +636,83 @@ def test_an_enter_that_is_held_down_removes_one_skill(fake, open_page, alice):
     expect(tags).to_have_text(["Rust ×", "Chess ×"])
     page.keyboard.press("Enter")
     expect(tags).to_have_text(["Chess ×"])
+
+
+@pytest.mark.parametrize("path, fields", [
+    ("/login", {"Email": "username", "Password": "current-password"}),
+    ("/signup", {"Username": "nickname", "Email": "username", "Password": "new-password",
+                 "Confirm Password": "new-password"}),
+])
+def test_the_browser_can_fill_in_the_forms(open_page, path, fields):
+    # People log in with their email address, so that is what a password manager saves as the username
+    page = open_form(open_page, path)
+    for label, purpose in fields.items():
+        expect(page.get_by_label(label, exact=True)).to_have_attribute("autocomplete", purpose)
+
+
+@pytest.mark.parametrize("path", ["/login", "/signup"])
+def test_a_form_sent_before_its_script_runs_puts_nothing_in_the_address(open_page, path):
+    page = open_page(None, path, before_load=lambda page: page.route("**/static/*.js", lambda route: route.abort()))
+    for field in page.locator("input").all():
+        field.fill("secret@example.com")
+    with page.expect_navigation():
+        page.click("button[type=submit]")
+    assert "secret" not in page.url
+
+
+@pytest.mark.parametrize("path, fields, wrong, error", [
+    ("/login", {}, "Email", "Please enter your email"),
+    ("/login", {"email": "a@example.com"}, "Password", "Please enter your password"),
+    ("/signup", {}, "Username", "Please enter a username"),
+    ("/signup", {"username": "newcomer", "email": "a@example.com", "password": "secret1",
+                 "confirm_password": "secret2"}, "Confirm Password", "Passwords do not match"),
+])
+def test_the_focus_goes_to_the_first_field_that_is_wrong(open_page, path, fields, wrong, error):
+    page = open_form(open_page, path)
+    submit(page, **fields)
+    field = page.get_by_label(wrong, exact=True)
+    expect(field).to_be_focused()
+    expect(field).to_have_accessible_description(error)
+
+
+@pytest.mark.parametrize("path, fields, wrong, error", [
+    ("/login", {"email": "a@example.com"}, "Password", "Please enter your password"),
+    ("/signup", {"username": "newcomer", "email": "a@example.com", "password": "secret1",
+                 "confirm-password": "secret2"}, "Confirm Password", "Passwords do not match"),
+    ("/signup", {"username": "newcomer", "email": "a@example.com", "password": "secret1",
+                 "confirm-password": "secret1"}, "Username",
+     "That username is taken or cannot be used. Please choose another one"),
+])
+def test_an_error_is_read_after_enter_in_its_own_field(open_page, path, fields, wrong, error):
+    page = open_form(open_page, path)
+    page.evaluate("window.supabaseStubSignUp = { error: 'Database error saving new user' }")
+    for name, value in fields.items():
+        page.fill(f"#{name}", value)
+    field = page.get_by_label(wrong, exact=True)
+    alert = page.get_by_role("alert")
+    for _ in range(2):
+        field.press("Enter")
+        # The focus is on the field already, which says nothing to a screen reader
+        expect(field).to_be_focused()
+        expect(alert).to_have_text(error)
+        expect(field).to_have_accessible_description(error)
+        # A new alert each time, since screen readers read one as it appears
+        alert.evaluate("(element) => element.append('seen')")
+    # From elsewhere the focus moves, and the error is read with the field only
+    page.locator("button[type=submit]").click()
+    expect(field).to_be_focused()
+    expect(field).to_have_accessible_description(error)
+    expect(alert).to_have_count(0)
+
+
+def test_an_error_in_the_report_dialog_is_read_after_enter(fake, open_page, alice, bob):
+    page = open_swipe_on(open_page, alice, bob)
+    report_button(page, "bob").click()
+    dialog = report_dialog(page, "bob")
+    expect(dialog.get_by_role("radio").first).to_be_focused()
+    page.keyboard.press("Enter")
+    # The dialog has another alert, for a report that could not be sent
+    expect(dialog.get_by_role("alert").filter(has_text="Choose why you are reporting them.")).to_have_count(1)
 
 
 @pytest.mark.parametrize("kind, role, seconds", [("error", "alert", 8), ("success", "status", 3)])

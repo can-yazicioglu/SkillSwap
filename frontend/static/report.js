@@ -185,14 +185,14 @@ function reportUser(username, consequence) {
       const writtenLength = Array.from(written).length;
       if (!reason) {
         showFieldError(reasonError, radios, 'Choose why you are reporting them.');
-        radios[0].focus();
+        focusError(radios[0], reasonError);
         return;
       }
       if (writtenLength > MAX_REPORT_DETAILS_LENGTH) {
         showFieldError(detailsError, [details],
           `Details can have at most ${MAX_REPORT_DETAILS_LENGTH.toLocaleString('en-US')} characters. ` +
           `These have ${writtenLength.toLocaleString('en-US')}.`);
-        details.focus();
+        focusError(details, detailsError);
         return;
       }
 

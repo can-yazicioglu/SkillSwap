@@ -18,16 +18,19 @@
 
       <hr style="border: none; border-top: 1px solid var(--bg-input);">
 
+      <!-- The fields have no names, so that a form sent before the script has loaded
+           does not put them in the address of the page -->
       <form id="login-form" class="flex-column gap-md">
         <div class="form-group">
           <label for="email">Email</label>
-          <input type="email" id="email" class="form-input" placeholder="Enter your email" aria-describedby="email-error">
+          <!-- Password managers save the email address as the name of the account -->
+          <input type="email" id="email" autocomplete="username" class="form-input" placeholder="Enter your email" aria-describedby="email-error">
           <span class="form-error" id="email-error"></span>
         </div>
 
         <div class="form-group">
           <label for="password">Password</label>
-          <input type="password" id="password" class="form-input" placeholder="Enter your password" aria-describedby="password-error">
+          <input type="password" id="password" autocomplete="current-password" class="form-input" placeholder="Enter your password" aria-describedby="password-error">
           <span class="form-error" id="password-error"></span>
         </div>
 

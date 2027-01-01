@@ -38,7 +38,7 @@ async function createAccount(username, email, password) {
   if (error) {
     if (error.message === PROFILE_REFUSED) {
       showError("username", "That username is taken or cannot be used. Please choose another one");
-      document.getElementById("username").focus();
+      focusFirstError(form);
     } else {
       showAlert(error.message, 'error');
     }
@@ -109,7 +109,10 @@ form.addEventListener("submit", async (e) => {
     hasError = true;
   }
 
-  if (hasError) return;
+  if (hasError) {
+    focusFirstError(form);
+    return;
+  }
 
   // Until Supabase answers, a second click or Enter must not send the form again
   submitButton.disabled = true;

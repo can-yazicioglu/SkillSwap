@@ -166,6 +166,26 @@ function clearAllErrors() {
   });
 }
 
+// Gives the focus to a field with an error, which screen readers then read with the
+// field. They read nothing when the field has the focus already, as after Enter in
+// it, so then the error becomes an alert.
+function focusError(field, errorEl) {
+  if (document.activeElement !== field) {
+    field.focus();
+    return;
+  }
+  const alert = document.createElement("span");
+  alert.setAttribute("role", "alert");
+  alert.textContent = errorEl.textContent;
+  errorEl.replaceChildren(alert);
+}
+
+// Does this for the first field of the form that has an error
+function focusFirstError(form) {
+  const field = form.querySelector(".form-input.error");
+  focusError(field, document.getElementById(`${field.id}-error`));
+}
+
 // How long a toast stays on the page. An error says what to do next, so there is
 // more time to read it.
 const TOAST_MS = 3000;
@@ -330,6 +350,8 @@ if (logoutBtn) {
 window.showError = showError;
 window.clearError = clearError;
 window.clearAllErrors = clearAllErrors;
+window.focusError = focusError;
+window.focusFirstError = focusFirstError;
 window.showAlert = showAlert;
 window.createSkillTag = createSkillTag;
 window.createAvatar = createAvatar;

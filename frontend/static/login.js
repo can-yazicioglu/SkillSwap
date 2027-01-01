@@ -20,7 +20,10 @@ form.addEventListener("submit", async (e) => {
     hasError = true;
   }
 
-  if (hasError) return;
+  if (hasError) {
+    focusFirstError(form);
+    return;
+  }
 
   const { data, error } = await supabase.auth.signInWithPassword({ email, password })
 
